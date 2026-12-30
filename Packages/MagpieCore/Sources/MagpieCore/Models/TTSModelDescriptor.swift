@@ -80,6 +80,19 @@ public struct TTSModelDescriptor: Identifiable, Codable, Equatable, Hashable, Se
     }
 }
 
+public enum NeuralEngineInstallState: Equatable, Sendable {
+    case unavailable
+    case idle
+    case downloading(progress: Double)
+    case ready
+    case failed(String)
+
+    public var isDownloading: Bool {
+        if case .downloading = self { return true }
+        return false
+    }
+}
+
 public enum ModelInstallState: Equatable, Sendable {
     case builtIn
     case notInstalled
@@ -124,7 +137,7 @@ public enum DefaultModelCatalog {
     public static let neuTTSMini1 = TTSModelDescriptor(
         id: neuTTSMini1ID,
         name: "NeuTTS Mini 1",
-        summary: "Lightweight multilingual local TTS model (9 languages, 24 kHz streaming). Requires accepting terms on Hugging Face and configuring an access token.",
+        summary: "Lightweight multilingual local TTS model (9 languages, 24 kHz streaming). Automatically enables Apple Neural Engine acceleration on supported Apple Silicon (~81 MB CPU + ~120 MB ANE).",
         runtime: .neuTTS,
         repoID: neuTTSMini1ID,
         homepageURL: URL(string: "https://huggingface.co/neuphonic/neutts-mini-1"),

@@ -16,6 +16,9 @@ struct MagpieReaderApp: App {
         modelStore.onWillInvalidateActiveModel = { _ in
             await playbackController.unloadEngine()
         }
+        modelStore.onNeuralEngineBecameReady = { _ in
+            await playbackController.markModelNeedsReloadIfIdle()
+        }
 
         _library = State(initialValue: libraryStore)
         _models = State(initialValue: modelStore)

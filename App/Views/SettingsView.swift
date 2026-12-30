@@ -17,6 +17,7 @@ struct SettingsView: View {
                     ModelRowView(
                         descriptor: descriptor,
                         installState: models.state(for: descriptor.id),
+                        neuralEngineState: models.neuralEngineStates[descriptor.id],
                         isActive: models.activeModelID == descriptor.id,
                         onDownload: { models.download(modelID: descriptor.id) },
                         onCancel: { models.cancelDownload(modelID: descriptor.id) },
@@ -149,6 +150,7 @@ struct SettingsView: View {
 private struct ModelRowView: View {
     let descriptor: TTSModelDescriptor
     let installState: ModelInstallState
+    let neuralEngineState: NeuralEngineInstallState?
     let isActive: Bool
     let onDownload: () -> Void
     let onCancel: () -> Void
@@ -222,6 +224,26 @@ private struct ModelRowView: View {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.red)
+            } else if case .installed = installState, let neuralEngineState {
+                switch neuralEngineState {
+                case .downloading(let progress):
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: progress)
+                        Text("Downloading Neural Engine acceleration (\(Int((progress * 100).rounded()))%)…")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                case .ready:
+                    Text("Neural Engine acceleration ready")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                case .failed(let message):
+                    Text("Neural Engine download failed: \(message)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                case .unavailable, .idle:
+                    EmptyView()
+                }
             }
         }
         .padding(.vertical, 4)

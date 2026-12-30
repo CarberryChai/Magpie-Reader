@@ -97,6 +97,20 @@ public enum TTSSynthesizerError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum TTSComputeBackend: String, Equatable, Sendable {
+    case cpu
+    case loadingNeuralEngine
+    case neuralEngine
+
+    public var shortLabel: String {
+        switch self {
+        case .cpu: "CPU"
+        case .loadingNeuralEngine: "Loading ANE"
+        case .neuralEngine: "ANE"
+        }
+    }
+}
+
 public protocol TTSSynthesizer: Sendable {
     var runtime: TTSRuntimeKind { get }
     func load(modelDirectory: URL?) async throws
@@ -106,6 +120,13 @@ public protocol TTSSynthesizer: Sendable {
         voiceID: String?,
         language: String?
     ) -> AsyncThrowingStream<AudioChunk, Error>
+    func currentComputeBackend() async -> TTSComputeBackend?
+}
+
+public extension TTSSynthesizer {
+    func currentComputeBackend() async -> TTSComputeBackend? {
+        nil
+    }
 }
 
 public enum DefaultSynthesizerFactory {

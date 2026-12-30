@@ -6,6 +6,7 @@ import Observation
 public final class ModelRegistryStore {
     public private(set) var catalog: [TTSModelDescriptor] = DefaultModelCatalog.all
     public private(set) var states: [String: ModelInstallState] = [:]
+    public private(set) var neuralEngineStates: [String: NeuralEngineInstallState] = [:]
     public private(set) var activeModelID: String = DefaultModelCatalog.systemSpeechID
     public private(set) var selectedVoices: [String: String] = [:]
     public private(set) var hasHuggingFaceToken: Bool = false
@@ -13,13 +14,28 @@ public final class ModelRegistryStore {
 
     /// Hook invoked before switching away from or deleting the currently active model.
     public var onWillInvalidateActiveModel: (@MainActor (String) async -> Void)?
+    /// Hook invoked when Neural Engine `.mlmodelc` bundles finish installing for a model.
+    public var onNeuralEngineBecameReady: (@MainActor (String) async -> Void)?
 
     public let storageDirectory: URL
+    public let enableNeuralEngineDownloads: Bool
     private let modelsDirectory: URL
     private let stateFileURL: URL
     private let downloadClient: any ModelDownloadClient
     private let tokenStore: any TokenStore
     private var downloadTasks: [String: Task<Void, Never>] = [:]
+    private var neuralEngineTasks: [String: Task<Void, Never>] = [:]
+
+    /// Whether this device supports NeuTTS Apple Neural Engine acceleration (FEAT_I8MM, non-simulator).
+    public static var supportsNeuralEngine: Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        var has: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        return sysctlbyname("hw.optional.arm.FEAT_I8MM", &has, &size, nil, 0) == 0 && has != 0
+        #endif
+    }
 
     private struct PersistedState: Codable {
         var activeModelID: String
@@ -30,18 +46,28 @@ public final class ModelRegistryStore {
     public init(
         storageDirectory: URL = LibraryStore.defaultStorageDirectory,
         downloadClient: any ModelDownloadClient = URLSessionModelDownloadClient(),
-        tokenStore: any TokenStore = KeychainTokenStore()
+        tokenStore: any TokenStore = KeychainTokenStore(),
+        enableNeuralEngineDownloads: Bool = ModelRegistryStore.supportsNeuralEngine
     ) {
         self.storageDirectory = storageDirectory
         self.modelsDirectory = storageDirectory.appendingPathComponent("Models", isDirectory: true)
         self.stateFileURL = storageDirectory.appendingPathComponent("models_state.json")
         self.downloadClient = downloadClient
         self.tokenStore = tokenStore
+        self.enableNeuralEngineDownloads = enableNeuralEngineDownloads
 
         try? FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
         loadPersistedState()
         refreshTokenPresence()
         refreshInstallStates()
+
+        if enableNeuralEngineDownloads {
+            for descriptor in catalog where descriptor.runtime == .neuTTS {
+                if case .installed = state(for: descriptor.id) {
+                    hydrateNeuralEngineIfNeeded(for: descriptor.id)
+                }
+            }
+        }
     }
 
     public var activeModel: TTSModelDescriptor {
@@ -99,6 +125,14 @@ public final class ModelRegistryStore {
         try tokenStore.saveToken(token)
         refreshTokenPresence()
         lastError = nil
+
+        if hasHuggingFaceToken && enableNeuralEngineDownloads {
+            for descriptor in catalog where descriptor.runtime == .neuTTS {
+                if case .installed = state(for: descriptor.id) {
+                    hydrateNeuralEngineIfNeeded(for: descriptor.id)
+                }
+            }
+        }
     }
 
     public func loadHuggingFaceToken() -> String? {
@@ -177,6 +211,9 @@ public final class ModelRegistryStore {
 
                 owner.states[modelID] = .installed(localDirectory: targetDir)
                 owner.downloadTasks.removeValue(forKey: modelID)
+                if owner.enableNeuralEngineDownloads && descriptor.runtime == .neuTTS {
+                    owner.hydrateNeuralEngineIfNeeded(for: modelID)
+                }
             } catch is CancellationError {
                 owner.states[modelID] = .notInstalled
                 owner.downloadTasks.removeValue(forKey: modelID)
@@ -192,7 +229,148 @@ public final class ModelRegistryStore {
     public func cancelDownload(modelID: String) {
         downloadTasks[modelID]?.cancel()
         downloadTasks.removeValue(forKey: modelID)
+        neuralEngineTasks[modelID]?.cancel()
+        neuralEngineTasks.removeValue(forKey: modelID)
         states[modelID] = .notInstalled
+        neuralEngineStates[modelID] = .idle
+    }
+
+    public func hydrateNeuralEngineIfNeeded(for modelID: String) {
+        guard enableNeuralEngineDownloads else {
+            neuralEngineStates[modelID] = .unavailable
+            return
+        }
+        guard let descriptor = catalog.first(where: { $0.id == modelID }),
+              descriptor.runtime == .neuTTS,
+              case .installed(let targetDir) = state(for: modelID),
+              neuralEngineTasks[modelID] == nil else {
+            return
+        }
+        guard let sumsSpec = descriptor.files.first(where: { $0.relativePath == "SHA256SUMS" }) else {
+            neuralEngineStates[modelID] = .idle
+            return
+        }
+
+        let token = try? tokenStore.loadToken()
+        let client = downloadClient
+        let baseURL = sumsSpec.remoteURL.deletingLastPathComponent()
+        let stagingRoot = targetDir.appendingPathComponent(".ane-staging", isDirectory: true)
+
+        let task = Task { [weak self] in
+            defer {
+                try? FileManager.default.removeItem(at: stagingRoot)
+            }
+            guard let owner = self else { return }
+
+            do {
+                let fm = FileManager.default
+                let sumsURL = targetDir.appendingPathComponent("SHA256SUMS")
+                if !fm.fileExists(atPath: sumsURL.path) {
+                    let tempSums = try await client.downloadFile(from: sumsSpec.remoteURL, bearerToken: token) { _ in }
+                    if fm.fileExists(atPath: sumsURL.path) {
+                        try fm.removeItem(at: sumsURL)
+                    }
+                    try fm.moveItem(at: tempSums, to: sumsURL)
+                }
+
+                let manifestText = try String(contentsOf: sumsURL, encoding: .utf8)
+                let manifest = SHA256Verifier.parseManifest(manifestText)
+
+                var bundles: [String: [(path: String, hash: String)]] = [:]
+                for (path, hash) in manifest {
+                    guard !path.hasPrefix("/") else { continue }
+                    let parts = path.split(separator: "/")
+                    guard !parts.contains(".."),
+                          let top = parts.first,
+                          top.hasSuffix(".mlmodelc") else {
+                        continue
+                    }
+                    bundles[String(top), default: []].append((path, hash))
+                }
+
+                guard !bundles.isEmpty else {
+                    owner.neuralEngineStates[modelID] = .idle
+                    owner.neuralEngineTasks.removeValue(forKey: modelID)
+                    return
+                }
+
+                let missingBundles = bundles
+                    .filter { !fm.fileExists(atPath: targetDir.appendingPathComponent($0.key, isDirectory: true).path) }
+                    .sorted { $0.key < $1.key }
+
+                guard !missingBundles.isEmpty else {
+                    owner.neuralEngineStates[modelID] = .ready
+                    owner.neuralEngineTasks.removeValue(forKey: modelID)
+                    return
+                }
+
+                let totalFiles = missingBundles.reduce(0) { $0 + $1.value.count }
+                var completedFiles = 0
+                owner.neuralEngineStates[modelID] = .downloading(progress: 0)
+
+                for (bundleName, entries) in missingBundles {
+                    try Task.checkCancellation()
+                    let bundleStagingDir = stagingRoot.appendingPathComponent(bundleName, isDirectory: true)
+                    try fm.createDirectory(at: bundleStagingDir, withIntermediateDirectories: true)
+
+                    for entry in entries.sorted(by: { $0.path < $1.path }) {
+                        try Task.checkCancellation()
+                        let fileURL = baseURL.appendingPathComponent(entry.path)
+                        let baseProgress = Double(completedFiles) / Double(max(totalFiles, 1))
+                        let fileWeight = 1.0 / Double(max(totalFiles, 1))
+
+                        let tempURL = try await client.downloadFile(from: fileURL, bearerToken: token) { [weak owner] fileProgress in
+                            let overall = min(baseProgress + fileProgress * fileWeight, 1.0)
+                            Task { @MainActor [weak owner] in
+                                guard let owner, case .downloading = owner.neuralEngineStates[modelID] else { return }
+                                owner.neuralEngineStates[modelID] = .downloading(progress: overall)
+                            }
+                        }
+
+                        // Verify SHA256 off the main actor before placing in staging.
+                        try await Task.detached(priority: .utility) {
+                            let actual = try SHA256Verifier.sha256Hex(of: tempURL)
+                            guard actual == entry.hash else {
+                                try? FileManager.default.removeItem(at: tempURL)
+                                throw ModelDownloadError.checksumMismatch(
+                                    file: entry.path,
+                                    expected: entry.hash,
+                                    actual: actual
+                                )
+                            }
+                        }.value
+
+                        let destURL = stagingRoot.appendingPathComponent(entry.path)
+                        try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if fm.fileExists(atPath: destURL.path) {
+                            try fm.removeItem(at: destURL)
+                        }
+                        try fm.moveItem(at: tempURL, to: destURL)
+                        completedFiles += 1
+                    }
+
+                    let finalBundleDir = targetDir.appendingPathComponent(bundleName, isDirectory: true)
+                    if fm.fileExists(atPath: finalBundleDir.path) {
+                        try fm.removeItem(at: finalBundleDir)
+                    }
+                    try fm.moveItem(at: bundleStagingDir, to: finalBundleDir)
+                }
+
+                owner.neuralEngineStates[modelID] = .ready
+                owner.neuralEngineTasks.removeValue(forKey: modelID)
+                if let hook = owner.onNeuralEngineBecameReady {
+                    await hook(modelID)
+                }
+            } catch is CancellationError {
+                owner.neuralEngineStates[modelID] = .idle
+                owner.neuralEngineTasks.removeValue(forKey: modelID)
+            } catch {
+                owner.neuralEngineStates[modelID] = .failed(error.localizedDescription)
+                owner.neuralEngineTasks.removeValue(forKey: modelID)
+            }
+        }
+
+        neuralEngineTasks[modelID] = task
     }
 
     public func activate(modelID: String) async {
@@ -225,6 +403,7 @@ public final class ModelRegistryStore {
             try FileManager.default.removeItem(at: targetDir)
         }
         states[modelID] = .notInstalled
+        neuralEngineStates[modelID] = enableNeuralEngineDownloads ? .idle : .unavailable
         savePersistedState()
     }
 

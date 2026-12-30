@@ -839,7 +839,7 @@ private struct ReaderPlaybackBar: View {
 
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(activeModelName)
+                    Text(playback.activeComputeBackend.map { "\(activeModelName) · \($0.shortLabel)" } ?? activeModelName)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(theme.ink)
                         .lineLimit(1)

@@ -225,6 +225,22 @@ public actor NeuTTSSynthesizer: TTSSynthesizer {
         #endif
     }
 
+    public func currentComputeBackend() async -> TTSComputeBackend? {
+        #if canImport(NeuTTS)
+        guard let model = modelHandle else { return nil }
+        switch neutts_model_compute(model) {
+        case NEUTTS_COMPUTE_NEURAL_ENGINE:
+            return .neuralEngine
+        case NEUTTS_COMPUTE_CPU_LOADING:
+            return .loadingNeuralEngine
+        default:
+            return .cpu
+        }
+        #else
+        return nil
+        #endif
+    }
+
     public func unload() async {
         #if canImport(NeuTTS)
         for (_, voice) in voiceHandles {

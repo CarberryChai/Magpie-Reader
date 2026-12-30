@@ -24,8 +24,10 @@ private struct MockDownloadClient: ModelDownloadClient {
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> URL {
         if let forcedError { throw forcedError }
-        let name = url.lastPathComponent
-        guard let data = filesByName[name] else {
+        let pathSuffix = filesByName.keys
+            .sorted { $0.count > $1.count }
+            .first { url.path.hasSuffix($0) }
+        guard let key = pathSuffix, let data = filesByName[key] else {
             throw ModelDownloadError.httpError(statusCode: 404, url: url)
         }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("mock-\(UUID().uuidString)")
@@ -166,5 +168,96 @@ struct ModelRegistryStoreTests {
         #expect(added.id == "community/tiny-tts")
         #expect(added.estimatedSizeMB == 42)
         #expect(store.catalog.contains(where: { $0.id == "community/tiny-tts" }))
+    }
+
+    @Test func automaticallyDownloadsAndVerifiesNeuralEngineBundles() async throws {
+        let dir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-ane-fresh")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let backbone = Data("backbone".utf8)
+        let decoder = Data("decoder".utf8)
+        let prefillMil = Data("prefill-mil".utf8)
+        let prefillWeight = Data("prefill-weight".utf8)
+        let seanetMil = Data("seanet-mil".utf8)
+        let manifest = """
+        \(Self.sha256(backbone))  neutts-backbone-q8_0.gguf
+        \(Self.sha256(decoder))  neutts-decoder-q8_0.gguf
+        \(Self.sha256(prefillMil))  neutts-backbone-q8_0.prefill.mlmodelc/model.mil
+        \(Self.sha256(prefillWeight))  neutts-backbone-q8_0.prefill.mlmodelc/weights/weight.bin
+        \(Self.sha256(seanetMil))  neutts-decoder-q8_0.seanet1.mlmodelc/model.mil
+        """
+
+        let client = MockDownloadClient(filesByName: [
+            "neutts-backbone-q8_0.gguf": backbone,
+            "neutts-decoder-q8_0.gguf": decoder,
+            "SHA256SUMS": Data(manifest.utf8),
+            "neutts-backbone-q8_0.prefill.mlmodelc/model.mil": prefillMil,
+            "neutts-backbone-q8_0.prefill.mlmodelc/weights/weight.bin": prefillWeight,
+            "neutts-decoder-q8_0.seanet1.mlmodelc/model.mil": seanetMil,
+        ])
+        let store = ModelRegistryStore(
+            storageDirectory: dir,
+            downloadClient: client,
+            tokenStore: InMemoryTokenStore(initialToken: "hf_test"),
+            enableNeuralEngineDownloads: true
+        )
+
+        var readyIDs: [String] = []
+        store.onNeuralEngineBecameReady = { readyIDs.append($0) }
+
+        store.download(modelID: DefaultModelCatalog.neuTTSMini1ID)
+        await Self.waitUntilNotBusy(store: store, modelID: DefaultModelCatalog.neuTTSMini1ID)
+        for _ in 0..<200 {
+            if store.neuralEngineStates[DefaultModelCatalog.neuTTSMini1ID] == .ready { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(store.neuralEngineStates[DefaultModelCatalog.neuTTSMini1ID] == .ready)
+        #expect(readyIDs == [DefaultModelCatalog.neuTTSMini1ID])
+
+        guard case .installed(let localDir) = store.state(for: DefaultModelCatalog.neuTTSMini1ID) else {
+            Issue.record("Expected installed model directory")
+            return
+        }
+        #expect(FileManager.default.fileExists(atPath: localDir.appendingPathComponent("neutts-backbone-q8_0.prefill.mlmodelc/weights/weight.bin").path))
+        #expect(FileManager.default.fileExists(atPath: localDir.appendingPathComponent("neutts-decoder-q8_0.seanet1.mlmodelc/model.mil").path))
+    }
+
+    @Test func autoHydratesNeuralEngineForAlreadyInstalledModelOnStartup() async throws {
+        let dir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-ane-hydrate")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let modelDir = dir.appendingPathComponent("Models/neuphonic__neutts-mini-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+
+        let backbone = Data("backbone".utf8)
+        let decoder = Data("decoder".utf8)
+        let seanetMil = Data("seanet-mil".utf8)
+        let manifest = """
+        \(Self.sha256(backbone))  neutts-backbone-q8_0.gguf
+        \(Self.sha256(decoder))  neutts-decoder-q8_0.gguf
+        \(Self.sha256(seanetMil))  neutts-decoder-q8_0.seanet1.mlmodelc/model.mil
+        """
+        try backbone.write(to: modelDir.appendingPathComponent("neutts-backbone-q8_0.gguf"))
+        try decoder.write(to: modelDir.appendingPathComponent("neutts-decoder-q8_0.gguf"))
+        try Data(manifest.utf8).write(to: modelDir.appendingPathComponent("SHA256SUMS"))
+
+        let client = MockDownloadClient(filesByName: [
+            "neutts-decoder-q8_0.seanet1.mlmodelc/model.mil": seanetMil,
+        ])
+        let store = ModelRegistryStore(
+            storageDirectory: dir,
+            downloadClient: client,
+            tokenStore: InMemoryTokenStore(initialToken: "hf_test"),
+            enableNeuralEngineDownloads: true
+        )
+
+        for _ in 0..<200 {
+            if store.neuralEngineStates[DefaultModelCatalog.neuTTSMini1ID] == .ready { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(store.neuralEngineStates[DefaultModelCatalog.neuTTSMini1ID] == .ready)
+        #expect(FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("neutts-decoder-q8_0.seanet1.mlmodelc/model.mil").path))
     }
 }

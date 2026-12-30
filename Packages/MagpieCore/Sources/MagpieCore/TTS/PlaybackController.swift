@@ -25,6 +25,7 @@ public final class PlaybackController {
     public private(set) var activeSentenceRange: Range<Int>?
     public private(set) var activeSentenceText: String?
     public private(set) var activeSentenceIndex: Int = 0
+    public private(set) var activeComputeBackend: TTSComputeBackend?
     public var playbackRate: Float = 1.0
 
     private let library: LibraryStore
@@ -202,6 +203,12 @@ public final class PlaybackController {
         }
         activeSynthesizer = nil
         loadedModelID = nil
+        activeComputeBackend = nil
+    }
+
+    public func markModelNeedsReloadIfIdle() async {
+        guard state == .idle else { return }
+        await unloadEngine()
     }
 
     // MARK: - Playback loop
@@ -218,6 +225,7 @@ public final class PlaybackController {
         try await synth.load(modelDirectory: modelDirectory)
         activeSynthesizer = synth
         loadedModelID = descriptor.id
+        activeComputeBackend = await synth.currentComputeBackend()
         return synth
     }
 
@@ -250,6 +258,7 @@ public final class PlaybackController {
                     self.activeSentenceIndex = item.cursor.sentenceIndex
                     self.activeSentenceRange = item.span.range
                     self.activeSentenceText = item.span.text
+                    self.activeComputeBackend = await synthesizer.currentComputeBackend()
                     self.library.updatePosition(position, for: bookID)
 
                     let sentenceLanguage = TTSLanguageDetector.detect(text: item.span.text, hint: fallbackLanguage)
