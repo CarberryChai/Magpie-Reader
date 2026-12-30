@@ -12,6 +12,44 @@ public struct TTSVoiceOption: Identifiable, Hashable, Sendable {
     }
 }
 
+public enum TTSLanguageDetector {
+    public static func baseLanguage(_ language: String) -> String {
+        let lower = language.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+        let base = lower.split(separator: "-").first.map(String.init) ?? lower
+        return base.isEmpty ? "en" : base
+    }
+
+    public static func detect(text: String?, hint: String?) -> String {
+        if let text, !text.isEmpty {
+            var hasKana = false
+            var hasHangul = false
+            var hasHan = false
+            for scalar in text.unicodeScalars {
+                let v = scalar.value
+                if (0x3040...0x30FF).contains(v) {
+                    hasKana = true
+                } else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) {
+                    hasHangul = true
+                } else if (0x4E00...0x9FFF).contains(v) {
+                    hasHan = true
+                }
+            }
+            if hasKana { return "ja" }
+            if hasHangul { return "ko" }
+            if hasHan { return "zh" }
+        }
+
+        guard let hint = hint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty else {
+            return "en"
+        }
+        let lower = hint.lowercased().replacingOccurrences(of: "_", with: "-")
+        if lower == "en-gb" { return "en-GB" }
+        return baseLanguage(lower)
+    }
+}
+
 public struct WordTiming: Equatable, Sendable {
     public let range: Range<Int>
     public let startTime: TimeInterval

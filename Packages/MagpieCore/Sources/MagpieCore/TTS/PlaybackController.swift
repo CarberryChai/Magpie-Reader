@@ -36,6 +36,7 @@ public final class PlaybackController {
     private var activeSynthesizer: (any TTSSynthesizer)?
     private var loadedModelID: String?
     private var playbackTask: Task<Void, Never>?
+    private var needsRestartOnResume = false
 
     private struct SentenceCursor: Equatable {
         var chapterIndex: Int
@@ -58,8 +59,8 @@ public final class PlaybackController {
     }
 
     public func play(bookID: UUID, from position: ReadingPosition, sentenceIndex: Int = 0) async {
-        cancelPlaybackTask()
-        await audioOutput.stop()
+        await cancelAndDrainPlaybackTask()
+        needsRestartOnResume = false
 
         activeBookID = bookID
         activePosition = position
@@ -92,6 +93,11 @@ public final class PlaybackController {
 
     public func resume() async {
         guard state == .paused else { return }
+        if needsRestartOnResume, let bookID = activeBookID, let position = activePosition {
+            needsRestartOnResume = false
+            await play(bookID: bookID, from: position, sentenceIndex: activeSentenceIndex)
+            return
+        }
         state = .playing
         await audioOutput.resume()
     }
@@ -111,8 +117,8 @@ public final class PlaybackController {
     }
 
     public func stop() async {
-        cancelPlaybackTask()
-        await audioOutput.stop()
+        await cancelAndDrainPlaybackTask()
+        needsRestartOnResume = false
         state = .idle
         activeSentenceRange = nil
         activeSentenceText = nil
@@ -171,11 +177,21 @@ public final class PlaybackController {
         await audioOutput.setRate(clamped)
     }
 
-    public func selectVoice(_ voiceID: String?) async {
-        let runtime = models.activeModel.runtime
-        models.setSelectedVoice(voiceID, for: runtime)
-        if state == .playing, let bookID = activeBookID, let position = activePosition {
-            await play(bookID: bookID, from: position, sentenceIndex: activeSentenceIndex)
+    public func selectVoice(_ voiceID: String?, language: String? = nil) async {
+        let runtime = models.resolvedActiveModel().0.runtime
+        models.setSelectedVoice(voiceID, for: runtime, language: language)
+        switch state {
+        case .playing, .loadingModel:
+            if let bookID = activeBookID, let position = activePosition {
+                await play(bookID: bookID, from: position, sentenceIndex: activeSentenceIndex)
+            }
+        case .paused:
+            // Discard buffered audio made with the old voice so resuming starts cleanly with the new one.
+            await cancelAndDrainPlaybackTask()
+            needsRestartOnResume = true
+            state = .paused
+        case .idle, .failed:
+            break
         }
     }
 
@@ -214,7 +230,7 @@ public final class PlaybackController {
         state = .playing
         let chunker = self.chunker
         let audio = self.audioOutput
-        let voiceID = models.selectedVoiceID(for: synthesizer.runtime)
+        let fallbackLanguage = language
 
         playbackTask = Task { [weak self] in
             guard let self else { return }
@@ -236,6 +252,10 @@ public final class PlaybackController {
                     self.activeSentenceText = item.span.text
                     self.library.updatePosition(position, for: bookID)
 
+                    let sentenceLanguage = TTSLanguageDetector.detect(text: item.span.text, hint: fallbackLanguage)
+                    let activeVoiceID = self.models.selectedVoiceID(for: synthesizer.runtime, language: sentenceLanguage)
+                        ?? self.models.selectedVoiceID(for: synthesizer.runtime, language: nil)
+
                     // Kick off synthesis of sentence N+1 while sentence N plays.
                     let currentChunks: [AudioChunk]
                     if let prefetch = nextPrefetch {
@@ -245,19 +265,22 @@ public final class PlaybackController {
                         currentChunks = try await Self.collectChunks(
                             synthesizer: synthesizer,
                             text: item.span.text,
-                            voiceID: voiceID,
-                            language: language
+                            voiceID: activeVoiceID,
+                            language: sentenceLanguage
                         )
                     }
 
                     if index + 1 < items.count {
                         let nextText = items[index + 1].span.text
+                        let nextLang = TTSLanguageDetector.detect(text: nextText, hint: fallbackLanguage)
+                        let nextVoiceID = self.models.selectedVoiceID(for: synthesizer.runtime, language: nextLang)
+                            ?? self.models.selectedVoiceID(for: synthesizer.runtime, language: nil)
                         nextPrefetch = Task {
                             try await Self.collectChunks(
                                 synthesizer: synthesizer,
                                 text: nextText,
-                                voiceID: voiceID,
-                                language: language
+                                voiceID: nextVoiceID,
+                                language: nextLang
                             )
                         }
                     }
@@ -378,8 +401,11 @@ public final class PlaybackController {
         return chunks
     }
 
-    private func cancelPlaybackTask() {
-        playbackTask?.cancel()
+    private func cancelAndDrainPlaybackTask() async {
+        let oldTask = playbackTask
         playbackTask = nil
+        oldTask?.cancel()
+        await audioOutput.stop()
+        await oldTask?.value
     }
 }

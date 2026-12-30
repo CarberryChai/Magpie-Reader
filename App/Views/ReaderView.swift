@@ -59,6 +59,16 @@ struct ReaderView: View {
         return pages[min(max(currentPageIndex, 0), pages.count - 1)]
     }
 
+    private var detectedBookLanguage: String {
+        let sample: String? = chapter?.paragraphs
+            .prefix(4)
+            .map(\.text)
+            .joined(separator: " ")
+            .prefix(300)
+            .description ?? book?.title
+        return TTSLanguageDetector.detect(text: sample, hint: book?.language)
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             PaperBackgroundView(theme: theme)
@@ -70,8 +80,9 @@ struct ReaderView: View {
                 ReaderPlaybackBar(
                     bookID: bookID,
                     fallbackPosition: currentReadingPosition,
-                    activeModelName: models.activeModel.name,
-                    runtime: models.activeModel.runtime,
+                    activeModelName: models.resolvedActiveModel().0.name,
+                    runtime: models.resolvedActiveModel().0.runtime,
+                    bookLanguage: detectedBookLanguage,
                     bookProgress: book.progress,
                     theme: theme
                 )
@@ -791,6 +802,7 @@ private struct ReaderPlaybackBar: View {
     let fallbackPosition: ReadingPosition
     let activeModelName: String
     let runtime: TTSRuntimeKind
+    let bookLanguage: String
     let bookProgress: Double
     let theme: ReaderThemeStyle
 
@@ -800,11 +812,11 @@ private struct ReaderPlaybackBar: View {
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     private var voiceOptions: [TTSVoiceOption] {
-        models.availableVoices(for: runtime)
+        models.availableVoices(for: runtime, language: bookLanguage)
     }
 
     private var selectedVoiceID: String? {
-        models.selectedVoiceID(for: runtime)
+        models.selectedVoiceID(for: runtime, language: bookLanguage)
     }
 
     private var selectedVoiceLabel: String {
@@ -812,7 +824,7 @@ private struct ReaderPlaybackBar: View {
               let match = voiceOptions.first(where: { $0.id == id }) else {
             return "Auto"
         }
-        return match.name.split(separator: " ").first.map(String.init) ?? match.name
+        return match.name
     }
 
     var body: some View {
@@ -861,10 +873,10 @@ private struct ReaderPlaybackBar: View {
 
                 Menu {
                     Button {
-                        Task { await playback.selectVoice(nil) }
+                        Task { await playback.selectVoice(nil, language: bookLanguage) }
                     } label: {
                         HStack {
-                            Text("Auto (by language)")
+                            Text("Auto")
                             if selectedVoiceID == nil {
                                 Image(systemName: "checkmark")
                             }
@@ -875,7 +887,7 @@ private struct ReaderPlaybackBar: View {
                         Divider()
                         ForEach(voiceOptions) { option in
                             Button {
-                                Task { await playback.selectVoice(option.id) }
+                                Task { await playback.selectVoice(option.id, language: bookLanguage) }
                             } label: {
                                 HStack {
                                     Text(option.name)

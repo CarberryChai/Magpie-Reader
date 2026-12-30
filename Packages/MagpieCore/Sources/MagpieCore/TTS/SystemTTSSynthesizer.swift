@@ -6,16 +6,26 @@ public final class SystemTTSSynthesizer: TTSSynthesizer {
 
     public init() {}
 
-    public static func availableVoiceOptions() -> [TTSVoiceOption] {
+    public static func availableVoiceOptions(forLanguage language: String? = nil) -> [TTSVoiceOption] {
         var seen: Set<String> = []
+        let targetBase = language.map(TTSLanguageDetector.baseLanguage)
         let filtered = AVSpeechSynthesisVoice.speechVoices().filter { voice in
             guard !seen.contains(voice.identifier) else { return false }
             let lang = voice.language.lowercased()
-            let keep = lang.hasPrefix("zh") || lang.hasPrefix("en") || lang.hasPrefix("ja") || lang.hasPrefix("ko")
+            let keep: Bool
+            if let targetBase {
+                keep = lang.hasPrefix(targetBase)
+            } else {
+                keep = lang.hasPrefix("zh") || lang.hasPrefix("en") || lang.hasPrefix("ja") || lang.hasPrefix("ko")
+            }
             if keep {
                 seen.insert(voice.identifier)
             }
             return keep
+        }
+
+        if filtered.isEmpty && targetBase != nil {
+            return availableVoiceOptions(forLanguage: nil)
         }
 
         let priority: (String) -> Int = { lang in
@@ -35,7 +45,10 @@ public final class SystemTTSSynthesizer: TTSSynthesizer {
                 if lhs.language != rhs.language { return lhs.language < rhs.language }
                 return lhs.name < rhs.name
             }
-            .map { TTSVoiceOption(id: $0.identifier, name: "\($0.name) (\($0.language))", language: $0.language) }
+            .map { voice in
+                let label = targetBase != nil ? voice.name : "\(voice.name) (\(voice.language))"
+                return TTSVoiceOption(id: voice.identifier, name: label, language: voice.language)
+            }
     }
 
     public func load(modelDirectory: URL?) async throws {

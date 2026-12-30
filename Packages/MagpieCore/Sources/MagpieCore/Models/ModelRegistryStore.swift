@@ -48,27 +48,36 @@ public final class ModelRegistryStore {
         catalog.first { $0.id == activeModelID } ?? DefaultModelCatalog.systemSpeech
     }
 
-    public func selectedVoiceID(for runtime: TTSRuntimeKind) -> String? {
-        selectedVoices[runtime.rawValue]
+    public func selectedVoiceID(for runtime: TTSRuntimeKind, language: String? = nil) -> String? {
+        let key = voiceStorageKey(runtime: runtime, language: language)
+        return selectedVoices[key]
     }
 
-    public func setSelectedVoice(_ voiceID: String?, for runtime: TTSRuntimeKind) {
+    public func setSelectedVoice(_ voiceID: String?, for runtime: TTSRuntimeKind, language: String? = nil) {
+        let key = voiceStorageKey(runtime: runtime, language: language)
         let trimmed = voiceID?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value = trimmed, !value.isEmpty {
-            selectedVoices[runtime.rawValue] = value
+            selectedVoices[key] = value
         } else {
-            selectedVoices.removeValue(forKey: runtime.rawValue)
+            selectedVoices.removeValue(forKey: key)
         }
         savePersistedState()
     }
 
-    public func availableVoices(for runtime: TTSRuntimeKind) -> [TTSVoiceOption] {
+    public func availableVoices(for runtime: TTSRuntimeKind, language: String? = nil) -> [TTSVoiceOption] {
         switch runtime {
         case .neuTTS:
-            NeuTTSVoiceCatalog.shared.allVoiceOptions()
+            NeuTTSVoiceCatalog.shared.voiceOptions(forLanguage: language)
         case .system:
-            SystemTTSSynthesizer.availableVoiceOptions()
+            SystemTTSSynthesizer.availableVoiceOptions(forLanguage: language)
         }
+    }
+
+    private func voiceStorageKey(runtime: TTSRuntimeKind, language: String?) -> String {
+        guard let language, !language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return runtime.rawValue
+        }
+        return "\(runtime.rawValue):\(TTSLanguageDetector.baseLanguage(language))"
     }
 
     public func state(for modelID: String) -> ModelInstallState {

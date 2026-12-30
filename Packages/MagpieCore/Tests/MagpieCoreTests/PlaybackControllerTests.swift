@@ -286,4 +286,63 @@ struct PlaybackControllerTests {
         #expect(!captured.isEmpty)
         #expect(captured.allSatisfy { $0 == "custom.system.voice" })
     }
+
+    @Test func filtersNeuTTSVoicesByLanguageAndSwitchesWhilePaused() async throws {
+        final class RecordingVoiceSynthesizer: TTSSynthesizer {
+            let runtime: TTSRuntimeKind = .system
+            let recorded = Mutex<[String?]>([])
+            func load(modelDirectory: URL?) async throws {}
+            func unload() async {}
+            func synthesizeStream(text: String, voiceID: String?, language: String?) -> AsyncThrowingStream<AudioChunk, Error> {
+                recorded.withLock { $0.append(voiceID) }
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(AudioChunk(samples: [0.1, 0.2], sampleRate: 24_000))
+                    continuation.finish()
+                }
+            }
+        }
+
+        let dir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-voice-filter")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let models = ModelRegistryStore(
+            storageDirectory: dir.appendingPathComponent("ModelsRoot", isDirectory: true),
+            tokenStore: InMemoryTokenStore()
+        )
+        let zhVoices = models.availableVoices(for: .neuTTS, language: "zh-CN")
+        #expect(zhVoices.map(\.id) == ["jun", "lin", "wei"])
+        #expect(zhVoices.map(\.name) == ["Jun", "Lin", "Wei"])
+
+        let enVoices = models.availableVoices(for: .neuTTS, language: "en-US")
+        #expect(enVoices.map(\.id) == ["arthur", "nora"])
+
+        let sourceEPUB = try TestEPUBFactory.makeSampleEPUB3(in: dir)
+        let library = LibraryStore(storageDirectory: dir.appendingPathComponent("Lib", isDirectory: true))
+        let book = try await library.importBook(from: sourceEPUB)
+        let synth = RecordingVoiceSynthesizer()
+        let controller = PlaybackController(
+            library: library,
+            models: models,
+            audioOutput: MockAudioOutput(),
+            synthesizerFactory: { _ in synth }
+        )
+
+        // Start Chinese chapter with "lin", pause, switch to "wei", then resume.
+        await controller.selectVoice("lin", language: "zh")
+        await controller.play(bookID: book.id, from: ReadingPosition(chapterIndex: 0, paragraphIndex: 1))
+        await controller.pause()
+        #expect(controller.state == .paused)
+
+        await controller.selectVoice("wei", language: "zh")
+        #expect(controller.state == .paused)
+        synth.recorded.withLock { $0.removeAll() }
+
+        await controller.resume()
+        await Self.waitUntilIdle(controller)
+
+        let afterResume = synth.recorded.withLock { $0 }
+        #expect(!afterResume.isEmpty)
+        #expect(afterResume.contains("wei"))
+        #expect(!afterResume.contains("lin"))
+    }
 }

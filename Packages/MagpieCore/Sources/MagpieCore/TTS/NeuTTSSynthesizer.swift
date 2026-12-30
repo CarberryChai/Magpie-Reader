@@ -83,6 +83,10 @@ public struct NeuTTSVoiceCatalog: Sendable {
     }
 
     public func allVoiceOptions() -> [TTSVoiceOption] {
+        voiceOptions(forLanguage: nil)
+    }
+
+    public func voiceOptions(forLanguage language: String?) -> [TTSVoiceOption] {
         let languageLabels: [String: String] = [
             "zh": "中文",
             "en": "English",
@@ -94,6 +98,20 @@ public struct NeuTTSVoiceCatalog: Sendable {
             "it": "Italiano",
             "pt": "Português",
         ]
+
+        if let language {
+            let base = TTSLanguageDetector.baseLanguage(language)
+            let filtered = voices.values
+                .filter { $0.language == base }
+                .sorted { $0.id < $1.id }
+            if !filtered.isEmpty {
+                return filtered.map { voice in
+                    let title = voice.id.prefix(1).uppercased() + voice.id.dropFirst()
+                    return TTSVoiceOption(id: voice.id, name: title, language: voice.language)
+                }
+            }
+        }
+
         let priority: [String: Int] = ["zh": 0, "en": 1, "ja": 2, "ko": 3]
         return voices.values
             .sorted { lhs, rhs in
@@ -320,30 +338,7 @@ public actor NeuTTSSynthesizer: TTSSynthesizer {
     #endif
 
     static func resolveLanguage(text: String, hint: String?) -> String {
-        var hasKana = false
-        var hasHangul = false
-        var hasHan = false
-        for scalar in text.unicodeScalars {
-            let v = scalar.value
-            if (0x3040...0x30FF).contains(v) {
-                hasKana = true
-            } else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) {
-                hasHangul = true
-            } else if (0x4E00...0x9FFF).contains(v) {
-                hasHan = true
-            }
-        }
-        if hasKana { return "ja" }
-        if hasHangul { return "ko" }
-        if hasHan { return "zh" }
-
-        guard let hint = hint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty else {
-            return "en"
-        }
-        let lower = hint.lowercased().replacingOccurrences(of: "_", with: "-")
-        if lower == "en-gb" { return "en-GB" }
-        let base = lower.split(separator: "-").first.map(String.init) ?? lower
-        return base.isEmpty ? "en" : base
+        TTSLanguageDetector.detect(text: text, hint: hint)
     }
 }
 
