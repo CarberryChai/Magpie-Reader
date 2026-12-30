@@ -72,8 +72,10 @@ struct BookshelfView: View {
             ) { result in
                 handleImportResult(result)
             }
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleDrop(providers: providers)
+            .dropDestination(for: URL.self) { urls, _ in
+                handleDroppedURLs(urls)
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
             }
             .overlay {
                 if isDropTargeted {
@@ -191,26 +193,21 @@ struct BookshelfView: View {
         }
     }
 
-    private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        var accepted = false
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            accepted = true
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil),
-                      url.pathExtension.lowercased() == "epub" else {
-                    return
-                }
-                Task { @MainActor in
-                    do {
-                        try await library.importBook(from: url)
-                    } catch {
-                        importError = error.localizedDescription
-                    }
+    private func handleDroppedURLs(_ urls: [URL]) -> Bool {
+        let epubURLs = urls.filter {
+            $0.isFileURL && $0.pathExtension.lowercased() == "epub"
+        }
+        guard !epubURLs.isEmpty else { return false }
+        Task {
+            for url in epubURLs {
+                do {
+                    try await library.importBook(from: url)
+                } catch {
+                    importError = error.localizedDescription
                 }
             }
         }
-        return accepted
+        return true
     }
 
     private func deleteBook(_ id: UUID) {
