@@ -65,6 +65,10 @@ public struct BookRecord: Identifiable, Codable, Equatable, Sendable {
         chapterParagraphCounts.reduce(0, +)
     }
 
+    public var firstReadableChapterIndex: Int {
+        chapterParagraphCounts.firstIndex(where: { $0 > 0 }) ?? 0
+    }
+
     public func computeProgress(for position: ReadingPosition) -> Double {
         let total = totalParagraphs
         guard total > 0 else { return 0 }

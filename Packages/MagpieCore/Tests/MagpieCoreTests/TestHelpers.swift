@@ -149,6 +149,72 @@ enum TestEPUBFactory {
         return url
     }
 
+    static func makeCoverFirstAndEdgeCaseEPUB(in directory: URL, filename: String = "edge.epub") throws -> URL {
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        let gbHTML = "<html><head><meta charset=\"gb18030\"/></head><body><p>这是中文编码测试。</body></html>"
+        let gbData = gbHTML.data(using: gb18030) ?? Data()
+
+        let url = directory.appendingPathComponent(filename)
+        try writeArchive(at: url, entries: [
+            ("mimetype", Data("application/epub+zip".utf8), .none),
+            ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8), .deflate),
+            ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Edge Case Book</dc:title>
+                    <dc:creator>Edge Author</dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="dup" href="cover.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="dup" href="unused.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="cover-img" href="cover.png" media-type="image/png" properties="cover-image"/>
+                    <item id="ch1" href="ch1.html" media-type="application/xhtml+xml"/>
+                    <item id="ch2" href="ch2.html" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="dup"/>
+                    <itemref idref="ch1"/>
+                    <itemref idref="ch2"/>
+                  </spine>
+                </package>
+                """.utf8), .deflate),
+            ("OEBPS/cover.png", minimalPNG, .none),
+            ("OEBPS/cover.xhtml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                  <head><title>Cover</title></head>
+                  <body><div><svg><image href="cover.png"/></svg></div></body>
+                </html>
+                """.utf8), .deflate),
+            ("OEBPS/ch1.html", Data("""
+                <html>
+                  <head><title>Ignored</title><script>var x = 1;</script></head>
+                  <body>
+                    Direct body prose&emsp;before section.
+                    <section>Section text with <ruby>汉字<rt>hànzì</rt></ruby>.</section>
+                    <p>Unclosed paragraph one
+                    <p>Unclosed paragraph two
+                    <table><tr><td>Table cell text</td></tr></table>
+                  </body>
+                </html>
+                """.utf8), .deflate),
+            ("OEBPS/ch2.html", gbData, .deflate),
+        ])
+        return url
+    }
+
     private static func writeArchive(
         at url: URL,
         entries: [(String, Data, CompressionMethod)]

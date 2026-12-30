@@ -59,4 +59,20 @@ struct LibraryStoreTests {
         #expect(book.computeProgress(for: ReadingPosition(chapterIndex: 1, paragraphIndex: 0)) == 0.75)
         #expect(book.computeProgress(for: ReadingPosition(chapterIndex: 1, paragraphIndex: 1)) == 1.0)
     }
+
+    @Test func skipsEmptyOpeningCoverChapterOnImport() async throws {
+        let rootDir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-library-cover")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let storageDir = rootDir.appendingPathComponent("Storage", isDirectory: true)
+        let sourceEPUB = try TestEPUBFactory.makeCoverFirstAndEdgeCaseEPUB(in: rootDir)
+
+        let store = LibraryStore(storageDirectory: storageDir)
+        let imported = try await store.importBook(from: sourceEPUB)
+
+        #expect(imported.chapterParagraphCounts[0] == 0)
+        #expect(imported.firstReadableChapterIndex == 1)
+        #expect(imported.position == ReadingPosition(chapterIndex: 1, paragraphIndex: 0))
+        #expect(imported.progress == 0.0)
+    }
 }

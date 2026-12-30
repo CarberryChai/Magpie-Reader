@@ -61,4 +61,39 @@ struct EPUBParserTests {
         #expect(chapter.paragraphs[1].text == "First line after break & entity.")
         #expect(chapter.paragraphs[2].text == "Nested paragraph “quoted”.")
     }
+
+    @Test func extractsDirectBodySectionRubyUnclosedPAndGB18030AndHandlesDuplicateManifestIDs() throws {
+        let dir = try TestEPUBFactory.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let epubURL = try TestEPUBFactory.makeCoverFirstAndEdgeCaseEPUB(in: dir)
+        let parser = EPUBParser()
+
+        let summary = try parser.inspect(at: epubURL)
+        #expect(summary.metadata.title == "Edge Case Book")
+        #expect(summary.chapterParagraphCounts[0] == 0)
+        #expect(summary.chapterParagraphCounts[1] >= 4)
+        #expect(summary.chapterParagraphCounts[2] == 1)
+
+        let ch1 = try parser.loadChapter(
+            at: epubURL,
+            spinePath: summary.spinePaths[1],
+            chapterIndex: 1,
+            fallbackTitle: "Ch1"
+        )
+        let ch1Texts = ch1.paragraphs.map(\.text)
+        #expect(ch1Texts.contains("Direct body prose before section."))
+        #expect(ch1Texts.contains("Section text with 汉字."))
+        #expect(ch1Texts.contains("Unclosed paragraph one"))
+        #expect(ch1Texts.contains("Unclosed paragraph two"))
+        #expect(ch1Texts.contains("Table cell text"))
+
+        let ch2 = try parser.loadChapter(
+            at: epubURL,
+            spinePath: summary.spinePaths[2],
+            chapterIndex: 2,
+            fallbackTitle: "Ch2"
+        )
+        #expect(ch2.paragraphs.map(\.text) == ["这是中文编码测试。"])
+    }
 }

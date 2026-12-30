@@ -106,6 +106,7 @@ public final class LibraryStore {
             }
         }.value
 
+        let firstReadable = imported.0.chapterParagraphCounts.firstIndex(where: { $0 > 0 }) ?? 0
         let record = BookRecord(
             id: bookID,
             title: imported.0.metadata.title,
@@ -116,7 +117,7 @@ public final class LibraryStore {
             spinePaths: imported.0.spinePaths,
             chapterParagraphCounts: imported.0.chapterParagraphCounts,
             toc: imported.0.toc,
-            position: ReadingPosition(),
+            position: ReadingPosition(chapterIndex: firstReadable, paragraphIndex: 0),
             progress: 0,
             importedAt: Date(),
             lastOpenedAt: nil

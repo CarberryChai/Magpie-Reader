@@ -102,10 +102,11 @@ public struct EPUBParser: Sendable {
     }
 
     private func readEntryData(path: String, in archive: Archive) throws -> Data? {
-        let normalized = Self.normalizePath(path)
+        let normalized = Self.normalizePath(path).precomposedStringWithCanonicalMapping
+        let lowered = normalized.lowercased()
         let entry = archive[normalized]
-            ?? archive.first { Self.normalizePath($0.path) == normalized }
-            ?? archive.first { Self.normalizePath($0.path).lowercased() == normalized.lowercased() }
+            ?? archive.first { Self.normalizePath($0.path).precomposedStringWithCanonicalMapping == normalized }
+            ?? archive.first { Self.normalizePath($0.path).precomposedStringWithCanonicalMapping.lowercased() == lowered }
 
         guard let entry else { return nil }
         var buffer = Data()
@@ -156,7 +157,10 @@ public struct EPUBParser: Sendable {
             throw EPUBError.invalidPackageDocument
         }
 
-        let manifestByID = Dictionary(uniqueKeysWithValues: delegate.manifest.map { ($0.id, $0) })
+        let manifestByID = Dictionary(
+            delegate.manifest.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         let spinePaths = delegate.spineIDRefs.compactMap { idRef -> String? in
             guard let item = manifestByID[idRef] else { return nil }
@@ -270,79 +274,99 @@ public struct EPUBParser: Sendable {
     }
 
     static func extractBlocks(from data: Data) -> [RawBlock] {
-        let delegate = XHTMLBlockDelegate()
-        let parser = XMLParser(data: data)
-        parser.shouldResolveExternalEntities = false
-        parser.delegate = delegate
-        if parser.parse(), !delegate.blocks.isEmpty {
-            return delegate.blocks
-        }
-
-        let html = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .utf16)
-            ?? String(decoding: data, as: UTF8.self)
-        return extractBlocksLenient(from: html)
+        let html = decodeHTMLData(data)
+        return HTMLBlockExtractor.extract(from: html)
     }
 
-    private static func extractBlocksLenient(from html: String) -> [RawBlock] {
-        var cleaned = html
-        // Remove non-body metadata and executable sections.
-        for tag in ["head", "script", "style", "svg"] {
-            let pattern = "(?is)<\(tag)\\b[^>]*>.*?</\(tag)>"
-            cleaned = cleaned.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+    static func decodeHTMLData(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+
+        // Detect BOM before sniffing declared encoding.
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            return String(decoding: data.dropFirst(3), as: UTF8.self)
+        }
+        if data.starts(with: [0xFF, 0xFE]) {
+            return String(data: data.dropFirst(2), encoding: .utf16LittleEndian) ?? String(decoding: data, as: UTF8.self)
+        }
+        if data.starts(with: [0xFE, 0xFF]) {
+            return String(data: data.dropFirst(2), encoding: .utf16BigEndian) ?? String(decoding: data, as: UTF8.self)
         }
 
-        // Replace <br> with newline separators before stripping remaining tags.
-        cleaned = cleaned.replacingOccurrences(
-            of: "(?i)<br\\s*/?>",
-            with: "\n",
-            options: .regularExpression
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+
+        // Sniff declared XML/HTML charset from the ASCII header prefix.
+        let headerPrefix = String(decoding: data.prefix(2048), as: UTF8.self).lowercased()
+        if let declared = sniffDeclaredEncoding(in: headerPrefix),
+           let decoded = String(data: data, encoding: declared) {
+            return decoded
+        }
+
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
         )
-
-        let blockPattern = "(?is)<(h[1-6]|p|blockquote|li)\\b[^>]*>(.*?)</\\1>|<(div)\\b[^>]*>((?:(?!<(?:p|h[1-6]|div|blockquote|li)\\b).)*?)</\\3>"
-        guard let regex = try? NSRegularExpression(pattern: blockPattern) else {
-            return []
-        }
-
-        let nsString = cleaned as NSString
-        let matches = regex.matches(in: cleaned, range: NSRange(location: 0, length: nsString.length))
-
-        var blocks: [RawBlock] = []
-        for match in matches {
-            let isLeafDiv = match.range(at: 3).location != NSNotFound
-            let tagRange = isLeafDiv ? match.range(at: 3) : match.range(at: 1)
-            let innerRange = isLeafDiv ? match.range(at: 4) : match.range(at: 2)
-            let tagName = nsString.substring(with: tagRange).lowercased()
-            let innerHTML = nsString.substring(with: innerRange)
-
-            let stripped = innerHTML.replacingOccurrences(
-                of: "(?s)<[^>]+>",
-                with: " ",
-                options: .regularExpression
-            )
-            let decoded = decodeHTMLEntities(stripped)
-            let normalized = normalizeWhitespace(decoded)
-            if !normalized.isEmpty {
-                blocks.append(RawBlock(text: normalized, isHeading: tagName.hasPrefix("h")))
+        for fallback in [gb18030, .shiftJIS, .isoLatin1, .utf16] {
+            if let decoded = String(data: data, encoding: fallback) {
+                return decoded
             }
         }
 
-        if blocks.isEmpty {
-            let stripped = cleaned.replacingOccurrences(
-                of: "(?s)<[^>]+>",
-                with: "\n",
-                options: .regularExpression
-            )
-            let decoded = decodeHTMLEntities(stripped)
-            for line in decoded.components(separatedBy: .newlines) {
-                let normalized = normalizeWhitespace(line)
-                if !normalized.isEmpty {
-                    blocks.append(RawBlock(text: normalized, isHeading: false))
-                }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func sniffDeclaredEncoding(in lowercaseHeader: String) -> String.Encoding? {
+        let patterns = [
+            "encoding\\s*=\\s*[\"']([^\"']+)[\"']",
+            "charset\\s*=\\s*[\"']?([a-z0-9._-]+)",
+        ]
+        var charset: String?
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(
+                   in: lowercaseHeader,
+                   range: NSRange(location: 0, length: (lowercaseHeader as NSString).length)
+               ) {
+                charset = (lowercaseHeader as NSString).substring(with: match.range(at: 1))
+                break
             }
         }
+        guard let charset else { return nil }
 
-        return blocks
+        switch charset {
+        case "utf-8", "utf8":
+            return .utf8
+        case "utf-16", "utf16":
+            return .utf16
+        case "utf-16le":
+            return .utf16LittleEndian
+        case "utf-16be":
+            return .utf16BigEndian
+        case "gbk", "gb2312", "gb18030", "gb_2312-80":
+            return String.Encoding(
+                rawValue: CFStringConvertEncodingToNSStringEncoding(
+                    CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+                )
+            )
+        case "big5":
+            return String.Encoding(
+                rawValue: CFStringConvertEncodingToNSStringEncoding(
+                    CFStringEncoding(CFStringEncodings.big5.rawValue)
+                )
+            )
+        case "shift_jis", "shift-jis", "sjis", "cp932":
+            return .shiftJIS
+        case "euc-jp":
+            return .japaneseEUC
+        case "iso-8859-1", "latin1":
+            return .isoLatin1
+        case "windows-1252", "cp1252":
+            return .windowsCP1252
+        default:
+            return nil
+        }
     }
 
     static func decodeHTMLEntities(_ text: String) -> String {
@@ -350,6 +374,9 @@ public struct EPUBParser: Sendable {
 
         let namedEntities: [String: String] = [
             "&nbsp;": " ",
+            "&emsp;": " ",
+            "&ensp;": " ",
+            "&thinsp;": " ",
             "&amp;": "&",
             "&lt;": "<",
             "&gt;": ">",
@@ -363,13 +390,13 @@ public struct EPUBParser: Sendable {
             "&rdquo;": "”",
             "&lsquo;": "‘",
             "&rsquo;": "’",
+            "&copy;": "©",
+            "&middot;": "·",
         ]
 
         var result = text
-        for (entity, replacement) in namedEntities {
-            if result.contains(entity) {
-                result = result.replacingOccurrences(of: entity, with: replacement)
-            }
+        for (entity, replacement) in namedEntities where result.contains(entity) {
+            result = result.replacingOccurrences(of: entity, with: replacement)
         }
 
         // Decode decimal numeric references: &#123;
@@ -403,6 +430,208 @@ public struct EPUBParser: Sendable {
         }
 
         return result
+    }
+
+    private enum HTMLBlockExtractor {
+        private static let skippedTags: Set<String> = [
+            "head", "script", "style", "svg", "title", "rt", "rp", "noscript",
+        ]
+        private static let inlineSkippedTags: Set<String> = ["rt", "rp"]
+        private static let blockTags: Set<String> = [
+            "h1", "h2", "h3", "h4", "h5", "h6",
+            "p", "div", "blockquote", "li",
+            "section", "article", "main", "pre",
+            "tr", "td", "th", "dt", "dd",
+            "figcaption", "header", "footer", "hr",
+        ]
+        private static let headingTags: Set<String> = ["h1", "h2", "h3", "h4", "h5", "h6"]
+
+        static func extract(from html: String) -> [RawBlock] {
+            let chars = Array(html)
+            let count = chars.count
+            var index = 0
+
+            var blocks: [RawBlock] = []
+            var buffer = ""
+            var skipStack: [String] = []
+            var headingDepth = 0
+            var currentIsHeading = false
+
+            func flushBuffer() {
+                guard !buffer.isEmpty else { return }
+                let decoded = EPUBParser.decodeHTMLEntities(buffer)
+                let normalized = EPUBParser.normalizeWhitespace(decoded)
+                if !normalized.isEmpty {
+                    blocks.append(RawBlock(text: normalized, isHeading: currentIsHeading))
+                }
+                buffer.removeAll(keepingCapacity: true)
+                currentIsHeading = headingDepth > 0
+            }
+
+            while index < count {
+                if chars[index] != "<" {
+                    if skipStack.isEmpty {
+                        buffer.append(chars[index])
+                    }
+                    index += 1
+                    continue
+                }
+
+                // HTML comment: <!-- ... -->
+                if matches(chars, at: index, literal: "<!--") {
+                    index += 4
+                    while index < count {
+                        if matches(chars, at: index, literal: "-->") {
+                            index += 3
+                            break
+                        }
+                        index += 1
+                    }
+                    continue
+                }
+
+                // CDATA section: <![CDATA[ ... ]]>
+                if matches(chars, at: index, literal: "<![CDATA[") {
+                    index += 9
+                    while index < count {
+                        if matches(chars, at: index, literal: "]]>") {
+                            index += 3
+                            break
+                        }
+                        if skipStack.isEmpty {
+                            buffer.append(chars[index])
+                        }
+                        index += 1
+                    }
+                    continue
+                }
+
+                // Declarations / processing instructions: <!DOCTYPE ...>, <?xml ...?>
+                if index + 1 < count, chars[index + 1] == "!" || chars[index + 1] == "?" {
+                    index = advancePastTagEnd(chars, from: index + 2)
+                    continue
+                }
+
+                // Regular start or end tag: <tag ...> or </tag>
+                var tagCursor = index + 1
+                var isClosing = false
+                if tagCursor < count && chars[tagCursor] == "/" {
+                    isClosing = true
+                    tagCursor += 1
+                }
+                while tagCursor < count && chars[tagCursor].isWhitespace {
+                    tagCursor += 1
+                }
+                let nameStart = tagCursor
+                while tagCursor < count && (chars[tagCursor].isLetter || chars[tagCursor].isNumber || chars[tagCursor] == ":" || chars[tagCursor] == "-" || chars[tagCursor] == "_") {
+                    tagCursor += 1
+                }
+
+                if nameStart == tagCursor {
+                    // Bare '<' character in prose.
+                    if skipStack.isEmpty {
+                        buffer.append(chars[index])
+                    }
+                    index += 1
+                    continue
+                }
+
+                let rawName = String(chars[nameStart..<tagCursor]).lowercased()
+                let tagName = EPUBParser.localName(rawName)
+                let (tagEnd, isSelfClosing) = findTagEnd(chars, from: tagCursor)
+                index = tagEnd
+
+                if skippedTags.contains(tagName) {
+                    if isClosing {
+                        if let matchIndex = skipStack.lastIndex(of: tagName) {
+                            skipStack.removeSubrange(matchIndex...)
+                        }
+                    } else if !isSelfClosing {
+                        if !inlineSkippedTags.contains(tagName) {
+                            flushBuffer()
+                        }
+                        skipStack.append(tagName)
+                    }
+                    continue
+                }
+
+                guard skipStack.isEmpty else { continue }
+
+                if tagName == "br" {
+                    if !buffer.isEmpty {
+                        buffer.append(" ")
+                    }
+                    continue
+                }
+
+                if blockTags.contains(tagName) {
+                    if headingTags.contains(tagName) {
+                        if isClosing {
+                            flushBuffer()
+                            if headingDepth > 0 { headingDepth -= 1 }
+                            currentIsHeading = headingDepth > 0
+                        } else if !isSelfClosing {
+                            flushBuffer()
+                            headingDepth += 1
+                            currentIsHeading = true
+                        }
+                    } else {
+                        flushBuffer()
+                    }
+                }
+            }
+
+            flushBuffer()
+            return blocks
+        }
+
+        private static func matches(_ chars: [Character], at start: Int, literal: String) -> Bool {
+            let target = Array(literal)
+            guard start + target.count <= chars.count else { return false }
+            for offset in 0..<target.count {
+                if chars[start + offset] != target[offset] {
+                    return false
+                }
+            }
+            return true
+        }
+
+        private static func advancePastTagEnd(_ chars: [Character], from start: Int) -> Int {
+            var i = start
+            var quote: Character?
+            while i < chars.count {
+                let ch = chars[i]
+                if let q = quote {
+                    if ch == q { quote = nil }
+                } else if ch == "\"" || ch == "'" {
+                    quote = ch
+                } else if ch == ">" {
+                    return i + 1
+                }
+                i += 1
+            }
+            return chars.count
+        }
+
+        private static func findTagEnd(_ chars: [Character], from start: Int) -> (Int, Bool) {
+            var i = start
+            var quote: Character?
+            var lastNonSpace: Character?
+            while i < chars.count {
+                let ch = chars[i]
+                if let q = quote {
+                    if ch == q { quote = nil }
+                } else if ch == "\"" || ch == "'" {
+                    quote = ch
+                } else if ch == ">" {
+                    return (i + 1, lastNonSpace == "/")
+                } else if !ch.isWhitespace {
+                    lastNonSpace = ch
+                }
+                i += 1
+            }
+            return (chars.count, false)
+        }
     }
 
     static func normalizeWhitespace(_ text: String) -> String {
@@ -703,121 +932,6 @@ public struct EPUBParser: Sendable {
             default:
                 break
             }
-        }
-    }
-
-    private final class XHTMLBlockDelegate: NSObject, XMLParserDelegate {
-        private static let blockTags: Set<String> = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote", "li"]
-        private static let skippedTags: Set<String> = ["head", "script", "style", "title", "svg"]
-
-        var blocks: [RawBlock] = []
-        private var skipDepth = 0
-        private var inBody = false
-        private var activeBlockTag: String?
-        private var blockBuffer = ""
-        private var divBuffer = ""
-        private var divDepth = 0
-        private var divHasChildBlock = false
-
-        func parser(
-            _ parser: XMLParser,
-            didStartElement elementName: String,
-            namespaceURI: String?,
-            qualifiedName qName: String?,
-            attributes attributeDict: [String: String]
-        ) {
-            let name = localName(elementName)
-            if Self.skippedTags.contains(name) {
-                skipDepth += 1
-                return
-            }
-            if skipDepth > 0 { return }
-
-            if name == "body" {
-                inBody = true
-                return
-            }
-            guard inBody else { return }
-
-            if Self.blockTags.contains(name) {
-                flushDivBufferIfLeaf()
-                divHasChildBlock = true
-                if activeBlockTag != nil {
-                    flushActiveBlock()
-                }
-                activeBlockTag = name
-                blockBuffer = ""
-            } else if name == "div" {
-                divDepth += 1
-                divHasChildBlock = false
-                divBuffer = ""
-            } else if name == "br" {
-                if activeBlockTag != nil {
-                    blockBuffer.append(" ")
-                } else if divDepth > 0 {
-                    divBuffer.append(" ")
-                }
-            }
-        }
-
-        func parser(_ parser: XMLParser, foundCharacters string: String) {
-            guard skipDepth == 0, inBody else { return }
-            if activeBlockTag != nil {
-                blockBuffer.append(string)
-            } else if divDepth > 0 {
-                divBuffer.append(string)
-            }
-        }
-
-        func parser(
-            _ parser: XMLParser,
-            didEndElement elementName: String,
-            namespaceURI: String?,
-            qualifiedName qName: String?
-        ) {
-            let name = localName(elementName)
-            if Self.skippedTags.contains(name), skipDepth > 0 {
-                skipDepth -= 1
-                return
-            }
-            guard skipDepth == 0 else { return }
-
-            if name == "body" {
-                flushActiveBlock()
-                flushDivBufferIfLeaf()
-                inBody = false
-                return
-            }
-            guard inBody else { return }
-
-            if name == activeBlockTag {
-                flushActiveBlock()
-            } else if name == "div", divDepth > 0 {
-                flushDivBufferIfLeaf()
-                divDepth -= 1
-            }
-        }
-
-        private func flushActiveBlock() {
-            guard let tag = activeBlockTag else { return }
-            let normalized = EPUBParser.normalizeWhitespace(blockBuffer)
-            if !normalized.isEmpty {
-                blocks.append(RawBlock(text: normalized, isHeading: tag.hasPrefix("h")))
-            }
-            activeBlockTag = nil
-            blockBuffer = ""
-        }
-
-        private func flushDivBufferIfLeaf() {
-            guard !divHasChildBlock else {
-                divBuffer = ""
-                return
-            }
-            let normalized = EPUBParser.normalizeWhitespace(divBuffer)
-            if !normalized.isEmpty {
-                blocks.append(RawBlock(text: normalized, isHeading: false))
-            }
-            divBuffer = ""
         }
     }
 
