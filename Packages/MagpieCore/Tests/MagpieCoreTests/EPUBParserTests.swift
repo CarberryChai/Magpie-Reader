@@ -107,4 +107,47 @@ struct EPUBParserTests {
         #expect(summary.toc.map(\.title) == ["Part I", "Chapter 1", "Chapter 2"])
         #expect(summary.toc.map(\.chapterIndex) == [0, 1, 2])
     }
+
+    @Test func extractsValidInlineAndSVGImagesAndDropsCorruptedImages() throws {
+        let dir = try TestEPUBFactory.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let epubURL = try TestEPUBFactory.makeInlineAndSVGImageEPUB(in: dir)
+        let parser = EPUBParser()
+        let summary = try parser.inspect(at: epubURL)
+        #expect(summary.chapterParagraphCounts == [0, 3])
+
+        let svgChapter = try parser.loadChapter(
+            at: epubURL,
+            spinePath: summary.spinePaths[0],
+            chapterIndex: 0,
+            fallbackTitle: "SVG"
+        )
+        #expect(svgChapter.paragraphs.isEmpty)
+        #expect(svgChapter.blocks.count == 1)
+        if case .image(let img) = svgChapter.blocks[0] {
+            #expect(img.archivePath == "OEBPS/images/good.png")
+            #expect(img.pixelWidth == 1)
+            #expect(img.pixelHeight == 1)
+        } else {
+            Issue.record("Expected SVG image block")
+        }
+
+        let mixed = try parser.loadChapter(
+            at: epubURL,
+            spinePath: summary.spinePaths[1],
+            chapterIndex: 1,
+            fallbackTitle: "Mixed"
+        )
+        #expect(mixed.paragraphs.map(\.text) == ["Title", "Before image.", "After image."])
+        #expect(mixed.paragraphs.map(\.paragraphIndex) == [0, 1, 2])
+        #expect(mixed.blocks.count == 4)
+
+        if case .image(let inlineImg) = mixed.blocks[2] {
+            #expect(inlineImg.archivePath == "OEBPS/images/good.png")
+            #expect(inlineImg.altText == "Sample diagram")
+        } else {
+            Issue.record("Expected valid inline image at block index 2")
+        }
+    }
 }

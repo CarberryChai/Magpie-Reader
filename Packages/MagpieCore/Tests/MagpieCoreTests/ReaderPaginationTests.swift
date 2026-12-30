@@ -93,4 +93,50 @@ struct ReaderPaginationTests {
         let reconstructed = pages.flatMap(\.slices).map(\.text).joined()
         #expect(reconstructed == chapter.paragraphs[0].text)
     }
+
+    @Test func paginatorHandlesMixedTextAndImagesAndImageOnlyChapters() {
+        let p0 = Paragraph(chapterIndex: 0, paragraphIndex: 0, text: "Chapter Heading", isHeading: true)
+        let p1 = Paragraph(chapterIndex: 0, paragraphIndex: 1, text: "First paragraph before the illustration.", isHeading: false)
+        let img = ChapterImage(chapterIndex: 0, blockIndex: 2, archivePath: "OEBPS/fig1.jpg", altText: "Figure 1", pixelWidth: 600, pixelHeight: 400)
+        let p2 = Paragraph(chapterIndex: 0, paragraphIndex: 2, text: "Paragraph after the illustration with enough text to verify full reconstruction.", isHeading: false)
+
+        let mixedChapter = ChapterContent(
+            index: 0,
+            title: "Mixed",
+            paragraphs: [p0, p1, p2],
+            blocks: [.paragraph(p0), .paragraph(p1), .image(img), .paragraph(p2)]
+        )
+        let viewport = CGSize(width: 340, height: 420)
+        let pages = ChapterPaginator.paginate(
+            chapter: mixedChapter,
+            pageSize: viewport,
+            appearance: ReaderAppearance(fontSize: 18, lineHeightMultiple: 1.6)
+        )
+
+        #expect(!pages.isEmpty)
+        let imageItems = pages.flatMap(\.items).compactMap { item -> PageImageSlice? in
+            if case .image(let slice) = item { return slice }
+            return nil
+        }
+        #expect(imageItems.count == 1)
+        #expect(imageItems[0].archivePath == "OEBPS/fig1.jpg")
+        #expect(imageItems[0].displayWidth <= viewport.width)
+        #expect(imageItems[0].displayHeight <= viewport.height * 0.90)
+
+        for paragraph in [p0, p1, p2] {
+            let text = pages.flatMap(\.slices).filter { $0.paragraphIndex == paragraph.paragraphIndex }.map(\.text).joined()
+            #expect(text == paragraph.text)
+        }
+
+        let onlyImg = ChapterImage(chapterIndex: 1, blockIndex: 0, archivePath: "OEBPS/title.jpg", pixelWidth: 600, pixelHeight: 900)
+        let imageOnlyChapter = ChapterContent(index: 1, title: "Title", paragraphs: [], blocks: [.image(onlyImg)])
+        let imagePages = ChapterPaginator.paginate(
+            chapter: imageOnlyChapter,
+            pageSize: viewport,
+            appearance: ReaderAppearance()
+        )
+        #expect(imagePages.count == 1)
+        #expect(imagePages[0].items.count == 1)
+        #expect(imagePages[0].anchor == PageAnchor(paragraphIndex: 0, charOffset: 0))
+    }
 }

@@ -232,20 +232,20 @@ struct ReaderView: View {
                 description: Text(loadError)
             )
         } else if let chapter {
-            if chapter.paragraphs.isEmpty {
+            if chapter.blocks.isEmpty {
                 ContentUnavailableView {
                     Label("No Readable Text", systemImage: "doc.text")
                 } description: {
                     Text("This page appears to contain only images or formatting.")
                 } actions: {
                     HStack(spacing: 12) {
-                        if book?.previousReadableChapterIndex(before: currentChapterIndex) != nil {
+                        if currentChapterIndex > 0 {
                             Button("Previous Chapter") {
                                 moveChapter(by: -1, startAtEnd: true)
                             }
                             .buttonStyle(.bordered)
                         }
-                        if book?.nextReadableChapterIndex(after: currentChapterIndex) != nil {
+                        if currentChapterIndex + 1 < (book?.totalChapters ?? 0) {
                             Button("Next Chapter") {
                                 moveChapter(by: 1, startAtEnd: false)
                             }
@@ -363,27 +363,45 @@ struct ReaderView: View {
     }
 
     private func renderPageSurface(_ page: ReaderPage) -> some View {
-        ZStack(alignment: .leading) {
+        let isImageOnlyPage = !page.items.isEmpty && page.items.allSatisfy {
+            if case .image = $0 { return true }
+            return false
+        }
+
+        return ZStack(alignment: .leading) {
             PaperBackgroundView(theme: theme)
 
             VStack(alignment: .leading, spacing: CGFloat(appearance.paragraphSpacing)) {
-                ForEach(page.slices) { slice in
-                    let isActiveParagraph = playback.activeBookID == bookID
-                        && playback.activePosition?.chapterIndex == slice.chapterIndex
-                        && playback.activePosition?.paragraphIndex == slice.paragraphIndex
-                    SliceRowView(
-                        slice: slice,
-                        appearance: appearance,
-                        theme: theme,
-                        isActive: isActiveParagraph,
-                        activeSentenceRange: isActiveParagraph ? playback.activeSentenceRange : nil
-                    ) {
-                        handleSliceTap(slice)
+                if isImageOnlyPage {
+                    Spacer(minLength: 0)
+                }
+
+                ForEach(page.items) { item in
+                    switch item {
+                    case .text(let slice):
+                        let isActiveParagraph = playback.activeBookID == bookID
+                            && playback.activePosition?.chapterIndex == slice.chapterIndex
+                            && playback.activePosition?.paragraphIndex == slice.paragraphIndex
+                        SliceRowView(
+                            slice: slice,
+                            appearance: appearance,
+                            theme: theme,
+                            isActive: isActiveParagraph,
+                            activeSentenceRange: isActiveParagraph ? playback.activeSentenceRange : nil
+                        ) {
+                            handleSliceTap(slice)
+                        }
+                    case .image(let imageSlice):
+                        ChapterImageSliceView(
+                            bookID: bookID,
+                            slice: imageSlice
+                        )
                     }
                 }
+
                 Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isImageOnlyPage ? .center : .topLeading)
         }
         .clipped()
     }
@@ -442,11 +460,11 @@ struct ReaderView: View {
     }
 
     private var canTurnBackward: Bool {
-        currentPageIndex > 0 || (book?.previousReadableChapterIndex(before: currentChapterIndex) != nil)
+        currentPageIndex > 0 || currentChapterIndex > 0
     }
 
     private var canTurnForward: Bool {
-        currentPageIndex + 1 < pages.count || (book?.nextReadableChapterIndex(after: currentChapterIndex) != nil)
+        currentPageIndex + 1 < pages.count || currentChapterIndex + 1 < (book?.totalChapters ?? 0)
     }
 
     // MARK: - Page turning & animation
@@ -471,7 +489,7 @@ struct ReaderView: View {
                 targetChapter: chapter,
                 targetPages: pages
             )
-        } else if book?.nextReadableChapterIndex(after: currentChapterIndex) != nil {
+        } else if currentChapterIndex + 1 < (book?.totalChapters ?? 0) {
             Task {
                 await turnAcrossChapter(from: currentChapterIndex, direction: .forward, fromPage: fromPage)
             }
@@ -498,7 +516,7 @@ struct ReaderView: View {
                 targetChapter: chapter,
                 targetPages: pages
             )
-        } else if book?.previousReadableChapterIndex(before: currentChapterIndex) != nil {
+        } else if currentChapterIndex > 0 {
             Task {
                 await turnAcrossChapter(from: currentChapterIndex, direction: .backward, fromPage: fromPage)
             }
@@ -511,15 +529,14 @@ struct ReaderView: View {
         fromPage: ReaderPage
     ) async {
         guard let book else { return }
-        var cursor = startChapterIndex
+        let step = direction == .forward ? 1 : -1
+        var cursor = startChapterIndex + step
 
-        while let targetChapterIndex = direction == .forward
-            ? book.nextReadableChapterIndex(after: cursor)
-            : book.previousReadableChapterIndex(before: cursor)
-        {
-            cursor = targetChapterIndex
+        while cursor >= 0 && cursor < book.totalChapters {
+            let targetChapterIndex = cursor
+            cursor += step
             guard let nextChapter = try? await library.loadChapter(bookID: bookID, chapterIndex: targetChapterIndex),
-                  !nextChapter.paragraphs.isEmpty else {
+                  !nextChapter.blocks.isEmpty else {
                 continue
             }
             let nextPages = ChapterPaginator.paginate(
@@ -531,6 +548,7 @@ struct ReaderView: View {
                 continue
             }
 
+            prewarmImages(for: nextChapter)
             let targetPageIndex = direction == .forward ? 0 : nextPages.count - 1
             let toPage = nextPages[targetPageIndex]
             let transition = direction == .forward
@@ -599,7 +617,7 @@ struct ReaderView: View {
         loadError = nil
         do {
             let loaded = try await library.loadChapter(bookID: bookID, chapterIndex: currentChapterIndex)
-            if loaded.paragraphs.isEmpty, let book {
+            if loaded.blocks.isEmpty, let book {
                 let forward = currentChapterIndex + 1 < book.totalChapters
                     ? Array((currentChapterIndex + 1)..<book.totalChapters)
                     : []
@@ -607,16 +625,13 @@ struct ReaderView: View {
                     ? Array((0..<currentChapterIndex).reversed())
                     : []
                 let candidates = searchDirection >= 0 ? (forward + backward) : (backward + forward)
-                let hasCounts = book.chapterParagraphCounts.count == book.totalChapters
 
                 for candidateIndex in candidates {
-                    if hasCounts && book.chapterParagraphCounts[candidateIndex] == 0 {
-                        continue
-                    }
                     let candidate = try await library.loadChapter(bookID: bookID, chapterIndex: candidateIndex)
-                    if !candidate.paragraphs.isEmpty {
+                    if !candidate.blocks.isEmpty {
                         chapter = candidate
                         currentChapterIndex = candidateIndex
+                        prewarmImages(for: candidate)
                         let newPages = ChapterPaginator.paginate(
                             chapter: candidate,
                             pageSize: textAreaSize,
@@ -645,6 +660,7 @@ struct ReaderView: View {
             }
 
             chapter = loaded
+            prewarmImages(for: loaded)
             let newPages = ChapterPaginator.paginate(
                 chapter: loaded,
                 pageSize: textAreaSize,
@@ -663,8 +679,23 @@ struct ReaderView: View {
         }
     }
 
+    private func prewarmImages(for chapter: ChapterContent) {
+        let paths = chapter.blocks.compactMap { block -> String? in
+            if case .image(let img) = block { return img.archivePath }
+            return nil
+        }.prefix(6)
+        guard !paths.isEmpty else { return }
+        let targetBookID = bookID
+        let imagePaths = Array(paths)
+        Task {
+            for path in imagePaths {
+                _ = await library.loadChapterImage(bookID: targetBookID, archivePath: path)
+            }
+        }
+    }
+
     private func repaginate(preserving anchor: PageAnchor?) {
-        guard let chapter, !chapter.paragraphs.isEmpty else {
+        guard let chapter, !chapter.blocks.isEmpty else {
             pages = []
             currentPageIndex = 0
             return
@@ -714,11 +745,7 @@ struct ReaderView: View {
 
     private func moveChapter(by delta: Int, startAtEnd: Bool) {
         guard let book, book.totalChapters > 0 else { return }
-        let resolved: Int? = delta >= 0
-            ? book.nextReadableChapterIndex(after: currentChapterIndex)
-            : book.previousReadableChapterIndex(before: currentChapterIndex)
-        let fallback = min(max(currentChapterIndex + delta, 0), book.totalChapters - 1)
-        let target = resolved ?? fallback
+        let target = min(max(currentChapterIndex + delta, 0), book.totalChapters - 1)
         guard target != currentChapterIndex else { return }
         currentChapterIndex = target
         library.updatePosition(ReadingPosition(chapterIndex: target, paragraphIndex: 0), for: bookID)
@@ -788,6 +815,40 @@ struct ReaderView: View {
                 .buttonStyle(.plain)
             }
             .navigationTitle("Contents")
+        }
+    }
+}
+
+private struct ChapterImageSliceView: View {
+    let bookID: UUID
+    let slice: PageImageSlice
+
+    @Environment(LibraryStore.self) private var library
+    @State private var loadedImage: CGImage?
+
+    var body: some View {
+        let displayImage = loadedImage ?? library.cachedChapterImage(bookID: bookID, archivePath: slice.archivePath)
+
+        Group {
+            if let image = displayImage {
+                Image(decorative: image, scale: 1.0)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            } else {
+                Color.clear
+            }
+        }
+        .frame(width: slice.displayWidth, height: slice.displayHeight)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .accessibilityLabel(slice.altText ?? "Illustration")
+        .task(id: "\(bookID.uuidString):\(slice.archivePath)") {
+            guard loadedImage == nil else { return }
+            if let cached = library.cachedChapterImage(bookID: bookID, archivePath: slice.archivePath) {
+                loadedImage = cached
+                return
+            }
+            loadedImage = await library.loadChapterImage(bookID: bookID, archivePath: slice.archivePath)
         }
     }
 }

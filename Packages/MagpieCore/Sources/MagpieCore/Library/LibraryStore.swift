@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Observation
 
@@ -30,6 +31,9 @@ public final class LibraryStore {
     private let indexURL: URL
     private let parser: EPUBParser
     private var chapterCache: [String: ChapterContent] = [:]
+    private var imageCache: [String: CGImage] = [:]
+    private var imageCacheOrder: [String] = []
+    private static let maxCachedImages = 32
 
     public static var defaultStorageDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -140,6 +144,9 @@ public final class LibraryStore {
             try? FileManager.default.removeItem(at: coversDirectory.appendingPathComponent(cover))
         }
         chapterCache = chapterCache.filter { !$0.key.hasPrefix("\(id.uuidString):") }
+        let prefix = "\(id.uuidString):"
+        imageCache = imageCache.filter { !$0.key.hasPrefix(prefix) }
+        imageCacheOrder.removeAll { $0.hasPrefix(prefix) }
         try saveIndex()
     }
 
@@ -175,6 +182,40 @@ public final class LibraryStore {
         }
         chapterCache[cacheKey] = chapter
         return chapter
+    }
+
+    public func cachedChapterImage(bookID: UUID, archivePath: String) -> CGImage? {
+        let key = "\(bookID.uuidString):\(archivePath)"
+        return imageCache[key]
+    }
+
+    public func loadChapterImage(bookID: UUID, archivePath: String) async -> CGImage? {
+        let key = "\(bookID.uuidString):\(archivePath)"
+        if let cached = imageCache[key] {
+            return cached
+        }
+        guard let book = book(for: bookID) else { return nil }
+        let epubPath = epubURL(for: book)
+        let epubParser = parser
+
+        let decoded = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard let data = try? epubParser.extractResourceData(at: epubPath, resourcePath: archivePath) else {
+                return nil
+            }
+            return EPUBParser.decodeImage(from: data)
+        }.value
+
+        guard let decoded else { return nil }
+        if imageCache[key] == nil {
+            imageCacheOrder.append(key)
+            if imageCacheOrder.count > Self.maxCachedImages,
+               let evicted = imageCacheOrder.first {
+                imageCacheOrder.removeFirst()
+                imageCache.removeValue(forKey: evicted)
+            }
+        }
+        imageCache[key] = decoded
+        return decoded
     }
 
     public func updatePosition(_ position: ReadingPosition, for bookID: UUID) {

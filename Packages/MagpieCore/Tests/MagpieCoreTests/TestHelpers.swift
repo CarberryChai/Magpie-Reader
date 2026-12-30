@@ -273,6 +273,57 @@ enum TestEPUBFactory {
         return url
     }
 
+    static func makeInlineAndSVGImageEPUB(in directory: URL, filename: String = "images.epub") throws -> URL {
+        let corruptJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]) + Data(repeating: 0, count: 64)
+        let url = directory.appendingPathComponent(filename)
+        try writeArchive(at: url, entries: [
+            ("mimetype", Data("application/epub+zip".utf8), .none),
+            ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8), .deflate),
+            ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Illustrated Book</dc:title>
+                    <dc:creator>Image Author</dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="c0" href="text/svgpage.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="c1" href="text/mixed.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="img1" href="images/good.png" media-type="image/png"/>
+                    <item id="img2" href="images/bad.jpg" media-type="image/jpeg"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="c0"/>
+                    <itemref idref="c1"/>
+                  </spine>
+                </package>
+                """.utf8), .deflate),
+            ("OEBPS/images/good.png", minimalPNG, .none),
+            ("OEBPS/images/bad.jpg", corruptJPEG, .none),
+            ("OEBPS/text/svgpage.xhtml", Data("""
+                <html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="../images/good.png"/></svg></body></html>
+                """.utf8), .deflate),
+            ("OEBPS/text/mixed.xhtml", Data("""
+                <html><body>
+                  <h1>Title</h1>
+                  <p>Before image.</p>
+                  <p><img src="../images/good.png" alt="Sample diagram"/></p>
+                  <p><img src="../images/bad.jpg" alt="Broken"/></p>
+                  <p><img src="../images/missing.png" alt="Missing"/></p>
+                  <p>After image.</p>
+                </body></html>
+                """.utf8), .deflate),
+        ])
+        return url
+    }
+
     private static func writeArchive(
         at url: URL,
         entries: [(String, Data, CompressionMethod)]

@@ -28,15 +28,72 @@ public struct Paragraph: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct ChapterImage: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let chapterIndex: Int
+    public let blockIndex: Int
+    public let archivePath: String
+    public let altText: String?
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+
+    public init(
+        chapterIndex: Int,
+        blockIndex: Int,
+        archivePath: String,
+        altText: String? = nil,
+        pixelWidth: Int,
+        pixelHeight: Int
+    ) {
+        self.id = "\(chapterIndex):img:\(blockIndex)"
+        self.chapterIndex = chapterIndex
+        self.blockIndex = blockIndex
+        self.archivePath = archivePath
+        self.altText = altText
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+    }
+
+    public var aspectRatio: Double {
+        guard pixelWidth > 0, pixelHeight > 0 else { return 1.0 }
+        return Double(pixelWidth) / Double(pixelHeight)
+    }
+}
+
+public enum ChapterBlock: Identifiable, Equatable, Sendable {
+    case paragraph(Paragraph)
+    case image(ChapterImage)
+
+    public var id: String {
+        switch self {
+        case .paragraph(let paragraph):
+            paragraph.id
+        case .image(let image):
+            image.id
+        }
+    }
+}
+
 public struct ChapterContent: Equatable, Sendable {
     public let index: Int
     public let title: String
     public let paragraphs: [Paragraph]
+    public let blocks: [ChapterBlock]
 
-    public init(index: Int, title: String, paragraphs: [Paragraph]) {
+    public init(
+        index: Int,
+        title: String,
+        paragraphs: [Paragraph],
+        blocks: [ChapterBlock]? = nil
+    ) {
         self.index = index
         self.title = title
         self.paragraphs = paragraphs
+        self.blocks = blocks ?? paragraphs.map { .paragraph($0) }
+    }
+
+    public var isEmpty: Bool {
+        blocks.isEmpty
     }
 }
 

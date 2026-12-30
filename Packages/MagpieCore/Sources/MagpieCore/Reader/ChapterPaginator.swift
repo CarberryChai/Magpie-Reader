@@ -40,22 +40,88 @@ public struct PageParagraphSlice: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct PageImageSlice: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let chapterIndex: Int
+    public let blockIndex: Int
+    public let archivePath: String
+    public let altText: String?
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let displayWidth: CGFloat
+    public let displayHeight: CGFloat
+    public let anchorParagraphIndex: Int
+
+    public init(
+        chapterIndex: Int,
+        blockIndex: Int,
+        archivePath: String,
+        altText: String?,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        displayWidth: CGFloat,
+        displayHeight: CGFloat,
+        anchorParagraphIndex: Int
+    ) {
+        self.id = "\(chapterIndex):img:\(blockIndex)"
+        self.chapterIndex = chapterIndex
+        self.blockIndex = blockIndex
+        self.archivePath = archivePath
+        self.altText = altText
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.displayWidth = displayWidth
+        self.displayHeight = displayHeight
+        self.anchorParagraphIndex = anchorParagraphIndex
+    }
+}
+
+public enum PageItem: Identifiable, Equatable, Sendable {
+    case text(PageParagraphSlice)
+    case image(PageImageSlice)
+
+    public var id: String {
+        switch self {
+        case .text(let slice):
+            slice.id
+        case .image(let image):
+            image.id
+        }
+    }
+}
+
 public struct ReaderPage: Identifiable, Equatable, Sendable {
     public let id: String
     public let chapterIndex: Int
     public let pageIndex: Int
-    public let slices: [PageParagraphSlice]
+    public let items: [PageItem]
 
-    public init(chapterIndex: Int, pageIndex: Int, slices: [PageParagraphSlice]) {
+    public var slices: [PageParagraphSlice] {
+        items.compactMap {
+            if case .text(let slice) = $0 { return slice }
+            return nil
+        }
+    }
+
+    public init(chapterIndex: Int, pageIndex: Int, items: [PageItem]) {
         self.id = "\(chapterIndex)-p\(pageIndex)"
         self.chapterIndex = chapterIndex
         self.pageIndex = pageIndex
-        self.slices = slices
+        self.items = items
+    }
+
+    public init(chapterIndex: Int, pageIndex: Int, slices: [PageParagraphSlice]) {
+        self.init(chapterIndex: chapterIndex, pageIndex: pageIndex, items: slices.map { .text($0) })
     }
 
     public var anchor: PageAnchor? {
-        guard let first = slices.first else { return nil }
-        return PageAnchor(paragraphIndex: first.paragraphIndex, charOffset: first.charRange.lowerBound)
+        if let firstText = slices.first {
+            return PageAnchor(paragraphIndex: firstText.paragraphIndex, charOffset: firstText.charRange.lowerBound)
+        }
+        if case .image(let img)? = items.first {
+            return PageAnchor(paragraphIndex: img.anchorParagraphIndex, charOffset: 0)
+        }
+        return nil
     }
 }
 
@@ -73,8 +139,7 @@ public struct ChapterPaginator: Sendable {
         pageSize: CGSize,
         appearance: ReaderAppearance
     ) -> [ReaderPage] {
-        let nonEmpty = chapter.paragraphs.filter { !$0.text.isEmpty }
-        guard !nonEmpty.isEmpty else { return [] }
+        guard !chapter.blocks.isEmpty else { return [] }
 
         let safeWidth = max(120, pageSize.width)
         let safeHeight = max(80, pageSize.height * 0.90)
@@ -91,11 +156,175 @@ public struct ChapterPaginator: Sendable {
             paragraphSpacing: appearance.paragraphSpacing + 6
         )
 
+        let hasImages = chapter.blocks.contains {
+            if case .image = $0 { return true }
+            return false
+        }
+
+        if !hasImages {
+            let nonEmpty = chapter.paragraphs.filter { !$0.text.isEmpty }
+            guard !nonEmpty.isEmpty else { return [] }
+            return paginateTextRun(
+                chapterIndex: chapter.index,
+                paragraphs: nonEmpty,
+                safeWidth: safeWidth,
+                safeHeight: safeHeight,
+                bodyFont: bodyFont,
+                headingFont: headingFont,
+                bodyStyle: bodyStyle,
+                headingStyle: headingStyle
+            )
+        }
+
+        var pages: [ReaderPage] = []
+        var currentItems: [PageItem] = []
+        var remainingHeight = safeHeight
+        var lastParagraphIndex = 0
+        var pendingParagraphs: [Paragraph] = []
+
+        func flushPage() {
+            guard !currentItems.isEmpty else { return }
+            pages.append(ReaderPage(chapterIndex: chapter.index, pageIndex: pages.count, items: currentItems))
+            currentItems.removeAll(keepingCapacity: true)
+            remainingHeight = safeHeight
+        }
+
+        func flushPendingText() {
+            guard !pendingParagraphs.isEmpty else { return }
+            let (combined, segments) = buildAttributedRun(
+                paragraphs: pendingParagraphs,
+                bodyFont: bodyFont,
+                headingFont: headingFont,
+                bodyStyle: bodyStyle,
+                headingStyle: headingStyle
+            )
+            pendingParagraphs.removeAll(keepingCapacity: true)
+            guard combined.length > 0 else { return }
+
+            let framesetter = CTFramesetterCreateWithAttributedString(combined as CFAttributedString)
+            let totalLength = combined.length
+            var cursor = 0
+
+            while cursor < totalLength {
+                let targetHeight = max(24, remainingHeight)
+                let path = CGPath(rect: CGRect(x: 0, y: 0, width: safeWidth, height: targetHeight), transform: nil)
+                let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: cursor, length: 0), path, nil)
+                let visible = CTFrameGetVisibleStringRange(frame)
+
+                if visible.length == 0 && !currentItems.isEmpty {
+                    flushPage()
+                    continue
+                }
+
+                let pageEnd: Int
+                if visible.length > 0 {
+                    pageEnd = min(totalLength, cursor + visible.length)
+                } else if let nextSegment = segments.first(where: { $0.utf16Location + $0.utf16Length > cursor }) {
+                    pageEnd = min(totalLength, max(cursor + 1, nextSegment.utf16Location + nextSegment.utf16Length))
+                } else {
+                    pageEnd = totalLength
+                }
+
+                let slices = buildSlices(
+                    chapterIndex: chapter.index,
+                    segments: segments,
+                    pageUTF16Range: cursor..<pageEnd
+                )
+                if !slices.isEmpty {
+                    for slice in slices {
+                        currentItems.append(.text(slice))
+                        lastParagraphIndex = slice.paragraphIndex
+                    }
+                }
+
+                if pageEnd < totalLength {
+                    flushPage()
+                } else {
+                    let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                        framesetter,
+                        CFRange(location: cursor, length: pageEnd - cursor),
+                        nil,
+                        CGSize(width: safeWidth, height: targetHeight),
+                        nil
+                    )
+                    remainingHeight -= suggested.height + CGFloat(appearance.paragraphSpacing)
+                    if remainingHeight < 36 {
+                        flushPage()
+                    }
+                }
+
+                if pageEnd <= cursor {
+                    break
+                }
+                cursor = pageEnd
+            }
+        }
+
+        let isImageOnlyChapter = chapter.paragraphs.allSatisfy { $0.text.isEmpty }
+        let maxImageHeight = isImageOnlyChapter ? safeHeight * 0.92 : safeHeight * 0.68
+
+        for block in chapter.blocks {
+            switch block {
+            case .paragraph(let paragraph):
+                if !paragraph.text.isEmpty {
+                    pendingParagraphs.append(paragraph)
+                }
+            case .image(let image):
+                flushPendingText()
+
+                let maxWidth = min(safeWidth, max(CGFloat(image.pixelWidth), 48))
+                let ratio = max(0.05, CGFloat(image.aspectRatio))
+                var displayWidth = maxWidth
+                var displayHeight = displayWidth / ratio
+                if displayHeight > maxImageHeight {
+                    displayHeight = maxImageHeight
+                    displayWidth = displayHeight * ratio
+                }
+                let neededHeight = displayHeight + CGFloat(appearance.paragraphSpacing)
+
+                if !currentItems.isEmpty && neededHeight > remainingHeight {
+                    flushPage()
+                }
+
+                currentItems.append(
+                    .image(
+                        PageImageSlice(
+                            chapterIndex: chapter.index,
+                            blockIndex: image.blockIndex,
+                            archivePath: image.archivePath,
+                            altText: image.altText,
+                            pixelWidth: image.pixelWidth,
+                            pixelHeight: image.pixelHeight,
+                            displayWidth: displayWidth,
+                            displayHeight: displayHeight,
+                            anchorParagraphIndex: lastParagraphIndex
+                        )
+                    )
+                )
+                remainingHeight -= neededHeight
+                if remainingHeight < 48 {
+                    flushPage()
+                }
+            }
+        }
+
+        flushPendingText()
+        flushPage()
+        return pages
+    }
+
+    private static func buildAttributedRun(
+        paragraphs: [Paragraph],
+        bodyFont: CTFont,
+        headingFont: CTFont,
+        bodyStyle: CTParagraphStyle,
+        headingStyle: CTParagraphStyle
+    ) -> (NSMutableAttributedString, [ParagraphSegment]) {
         let combined = NSMutableAttributedString()
         var segments: [ParagraphSegment] = []
-        segments.reserveCapacity(nonEmpty.count)
+        segments.reserveCapacity(paragraphs.count)
 
-        for (index, paragraph) in nonEmpty.enumerated() {
+        for (index, paragraph) in paragraphs.enumerated() {
             let font = paragraph.isHeading ? headingFont : bodyFont
             let style = paragraph.isHeading ? headingStyle : bodyStyle
             let attributes: [NSAttributedString.Key: Any] = [
@@ -113,10 +342,31 @@ public struct ChapterPaginator: Sendable {
                     utf16Length: nsText.length
                 )
             )
-            if index + 1 < nonEmpty.count {
+            if index + 1 < paragraphs.count {
                 combined.append(NSAttributedString(string: "\n", attributes: attributes))
             }
         }
+
+        return (combined, segments)
+    }
+
+    private static func paginateTextRun(
+        chapterIndex: Int,
+        paragraphs: [Paragraph],
+        safeWidth: CGFloat,
+        safeHeight: CGFloat,
+        bodyFont: CTFont,
+        headingFont: CTFont,
+        bodyStyle: CTParagraphStyle,
+        headingStyle: CTParagraphStyle
+    ) -> [ReaderPage] {
+        let (combined, segments) = buildAttributedRun(
+            paragraphs: paragraphs,
+            bodyFont: bodyFont,
+            headingFont: headingFont,
+            bodyStyle: bodyStyle,
+            headingStyle: headingStyle
+        )
 
         let framesetter = CTFramesetterCreateWithAttributedString(combined as CFAttributedString)
         let totalLength = combined.length
@@ -144,12 +394,12 @@ public struct ChapterPaginator: Sendable {
             }
 
             let slices = buildSlices(
-                chapterIndex: chapter.index,
+                chapterIndex: chapterIndex,
                 segments: segments,
                 pageUTF16Range: cursor..<pageEnd
             )
             if !slices.isEmpty {
-                pages.append(ReaderPage(chapterIndex: chapter.index, pageIndex: pageIndex, slices: slices))
+                pages.append(ReaderPage(chapterIndex: chapterIndex, pageIndex: pageIndex, slices: slices))
                 pageIndex += 1
             }
 

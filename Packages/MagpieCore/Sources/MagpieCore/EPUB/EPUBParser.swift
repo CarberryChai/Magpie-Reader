@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import ZIPFoundation
 
 public struct EPUBParser: Sendable {
@@ -34,10 +35,16 @@ public struct EPUBParser: Sendable {
         for (index, spinePath) in opf.spinePaths.enumerated() {
             if let data = try readEntryData(path: spinePath, in: archive) {
                 let blocks = Self.extractBlocks(from: data)
-                chapterParagraphCounts.append(blocks.count)
-                if let heading = blocks.first(where: { $0.isHeading })?.text {
-                    firstHeadingByChapter[index] = heading
+                var textCount = 0
+                for block in blocks {
+                    if case .text(let text, let isHeading) = block {
+                        textCount += 1
+                        if isHeading, firstHeadingByChapter[index] == nil {
+                            firstHeadingByChapter[index] = text
+                        }
+                    }
                 }
+                chapterParagraphCounts.append(textCount)
             } else {
                 chapterParagraphCounts.append(0)
             }
@@ -68,27 +75,84 @@ public struct EPUBParser: Sendable {
             throw EPUBError.missingChapter(spinePath)
         }
 
-        let blocks = Self.extractBlocks(from: data)
-        let paragraphs = blocks.enumerated().map { offset, block in
-            Paragraph(
-                chapterIndex: chapterIndex,
-                paragraphIndex: offset,
-                text: block.text,
-                isHeading: block.isHeading
-            )
+        let rawBlocks = Self.extractBlocks(from: data)
+        let baseDirectory = parentDirectory(of: spinePath)
+        var paragraphs: [Paragraph] = []
+        var blocks: [ChapterBlock] = []
+        var validatedDimensions: [String: (Int, Int)?] = [:]
+
+        for rawBlock in rawBlocks {
+            switch rawBlock {
+            case .text(let text, let isHeading):
+                let paragraph = Paragraph(
+                    chapterIndex: chapterIndex,
+                    paragraphIndex: paragraphs.count,
+                    text: text,
+                    isHeading: isHeading
+                )
+                paragraphs.append(paragraph)
+                blocks.append(.paragraph(paragraph))
+
+            case .image(let src, let alt):
+                let trimmedSrc = src.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedSrc.isEmpty,
+                      !trimmedSrc.lowercased().hasPrefix("data:") else {
+                    continue
+                }
+                let archivePath = Self.resolvePath(href: trimmedSrc, baseDirectory: baseDirectory)
+                let dims: (Int, Int)?
+                if let cached = validatedDimensions[archivePath] {
+                    dims = cached
+                } else if let imageData = try? readEntryData(path: archivePath, in: archive),
+                          let cgImage = Self.decodeImage(from: imageData) {
+                    dims = (cgImage.width, cgImage.height)
+                    validatedDimensions[archivePath] = dims
+                } else {
+                    dims = nil
+                    validatedDimensions[archivePath] = nil
+                }
+
+                if let dims {
+                    let image = ChapterImage(
+                        chapterIndex: chapterIndex,
+                        blockIndex: blocks.count,
+                        archivePath: archivePath,
+                        altText: alt,
+                        pixelWidth: dims.0,
+                        pixelHeight: dims.1
+                    )
+                    blocks.append(.image(image))
+                }
+            }
         }
 
         let headingTitle = paragraphs.first(where: { $0.isHeading })?.text
         return ChapterContent(
             index: chapterIndex,
             title: headingTitle ?? fallbackTitle,
-            paragraphs: paragraphs
+            paragraphs: paragraphs,
+            blocks: blocks
         )
     }
 
     public func extractCoverData(at epubURL: URL, coverPath: String) throws -> Data? {
+        try extractResourceData(at: epubURL, resourcePath: coverPath)
+    }
+
+    public func extractResourceData(at epubURL: URL, resourcePath: String) throws -> Data? {
         let archive = try openArchive(at: epubURL)
-        return try readEntryData(path: coverPath, in: archive)
+        return try readEntryData(path: resourcePath, in: archive)
+    }
+
+    public static func decodeImage(from data: Data) -> CGImage? {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.width > 0,
+              image.height > 0 else {
+            return nil
+        }
+        return image
     }
 
     // MARK: - Archive helpers
@@ -268,9 +332,9 @@ public struct EPUBParser: Sendable {
 
     // MARK: - XHTML block extraction
 
-    struct RawBlock {
-        let text: String
-        let isHeading: Bool
+    enum RawBlock: Equatable {
+        case text(String, isHeading: Bool)
+        case image(src: String, alt: String?)
     }
 
     static func extractBlocks(from data: Data) -> [RawBlock] {
@@ -462,7 +526,7 @@ public struct EPUBParser: Sendable {
                 let decoded = EPUBParser.decodeHTMLEntities(buffer)
                 let normalized = EPUBParser.normalizeWhitespace(decoded)
                 if !normalized.isEmpty {
-                    blocks.append(RawBlock(text: normalized, isHeading: currentIsHeading))
+                    blocks.append(.text(normalized, isHeading: currentIsHeading))
                 }
                 buffer.removeAll(keepingCapacity: true)
                 currentIsHeading = headingDepth > 0
@@ -539,6 +603,7 @@ public struct EPUBParser: Sendable {
                 let rawName = String(chars[nameStart..<tagCursor]).lowercased()
                 let tagName = EPUBParser.localName(rawName)
                 let (tagEnd, isSelfClosing) = findTagEnd(chars, from: tagCursor)
+                let attrEnd = max(tagCursor, isSelfClosing ? tagEnd - 2 : tagEnd - 1)
                 index = tagEnd
 
                 if skippedTags.contains(tagName) {
@@ -555,7 +620,27 @@ public struct EPUBParser: Sendable {
                     continue
                 }
 
+                // Extract <image href="..."> inside <svg> containers.
+                if tagName == "image", !isClosing, !skipStack.isEmpty, skipStack.allSatisfy({ $0 == "svg" }) {
+                    let attrs = parseAttributes(in: chars, from: tagCursor, to: attrEnd)
+                    if let href = (attrs["href"] ?? attrs["xlink:href"]).nonEmptyTrimmed {
+                        flushBuffer()
+                        blocks.append(.image(src: href, alt: nil))
+                    }
+                    continue
+                }
+
                 guard skipStack.isEmpty else { continue }
+
+                if tagName == "img", !isClosing {
+                    let attrs = parseAttributes(in: chars, from: tagCursor, to: attrEnd)
+                    if let src = attrs["src"].nonEmptyTrimmed {
+                        flushBuffer()
+                        let alt = attrs["alt"].map { EPUBParser.normalizeWhitespace($0) }.nonEmptyTrimmed
+                        blocks.append(.image(src: src, alt: alt))
+                    }
+                    continue
+                }
 
                 if tagName == "br" {
                     if !buffer.isEmpty {
@@ -631,6 +716,61 @@ public struct EPUBParser: Sendable {
                 i += 1
             }
             return (chars.count, false)
+        }
+
+        private static func parseAttributes(in chars: [Character], from start: Int, to end: Int) -> [String: String] {
+            var attrs: [String: String] = [:]
+            var i = start
+            let limit = min(end, chars.count)
+
+            while i < limit {
+                while i < limit && (chars[i].isWhitespace || chars[i] == "/") {
+                    i += 1
+                }
+                let nameStart = i
+                while i < limit && !chars[i].isWhitespace && chars[i] != "=" && chars[i] != "/" {
+                    i += 1
+                }
+                guard i > nameStart else {
+                    i += 1
+                    continue
+                }
+                let name = String(chars[nameStart..<i]).lowercased()
+
+                while i < limit && chars[i].isWhitespace {
+                    i += 1
+                }
+                guard i < limit && chars[i] == "=" else {
+                    continue
+                }
+                i += 1
+                while i < limit && chars[i].isWhitespace {
+                    i += 1
+                }
+                guard i < limit else { break }
+
+                let rawValue: String
+                if chars[i] == "\"" || chars[i] == "'" {
+                    let quote = chars[i]
+                    i += 1
+                    let valStart = i
+                    while i < limit && chars[i] != quote {
+                        i += 1
+                    }
+                    rawValue = String(chars[valStart..<i])
+                    if i < limit { i += 1 }
+                } else {
+                    let valStart = i
+                    while i < limit && !chars[i].isWhitespace && chars[i] != "/" {
+                        i += 1
+                    }
+                    rawValue = String(chars[valStart..<i])
+                }
+
+                attrs[name] = EPUBParser.decodeHTMLEntities(rawValue)
+            }
+
+            return attrs
         }
     }
 
