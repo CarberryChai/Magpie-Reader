@@ -61,7 +61,8 @@ public struct URLSessionModelDownloadClient: ModelDownloadClient {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let (bytes, response) = try await session.bytes(for: request)
+        let delegate = RedirectAuthStripper()
+        let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ModelDownloadError.httpError(statusCode: -1, url: url)
         }
@@ -131,7 +132,8 @@ public struct URLSessionModelDownloadClient: ModelDownloadClient {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await session.data(for: request)
+        let delegate = RedirectAuthStripper()
+        let (data, response) = try await session.data(for: request, delegate: delegate)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ModelDownloadError.httpError(statusCode: -1, url: apiURL)
         }
@@ -180,6 +182,23 @@ public struct URLSessionModelDownloadClient: ModelDownloadClient {
         let components = url.pathComponents.filter { $0 != "/" }
         guard components.count >= 2 else { return nil }
         return URL(string: "https://huggingface.co/\(components[0])/\(components[1])")
+    }
+}
+
+/// Drops Authorization headers when redirects cross hosts (e.g. huggingface.co to CDN storage).
+private final class RedirectAuthStripper: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        var redirected = request
+        if redirected.url?.host != task.originalRequest?.url?.host
+            || redirected.url?.scheme != task.originalRequest?.url?.scheme {
+            redirected.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        return redirected
     }
 }
 

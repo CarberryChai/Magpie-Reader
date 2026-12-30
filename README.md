@@ -30,5 +30,5 @@ System Speech (`AVSpeechSynthesizer`) works out of the box with zero downloads. 
    ```bash
    ./scripts/setup_neutts.sh
    ```
-3. Add `Vendor/neutts/runtime/swift` as a local package in `project.yml` and regenerate with `xcodegen generate`.
+3. Add `Vendor/neutts/runtime` as a local package in `project.yml` and regenerate with `xcodegen generate`.
 4. Open Settings in Magpie Reader, save your Hugging Face token (stored in Keychain), and download `NeuTTS Mini 1`.

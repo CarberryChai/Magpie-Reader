@@ -1,5 +1,25 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
+
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let neuTTSPath = packageDir
+    .appendingPathComponent("../../Vendor/neutts/runtime")
+    .standardizedFileURL
+let hasNeuTTS = FileManager.default.fileExists(
+    atPath: neuTTSPath.appendingPathComponent("dist/apple/NeuTTS.xcframework").path
+)
+
+var packageDependencies: [Package.Dependency] = [
+    .package(url: "https://github.com/weichsel/ZIPFoundation.git", from: "0.9.21"),
+]
+var targetDependencies: [Target.Dependency] = [
+    .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+]
+if hasNeuTTS {
+    packageDependencies.append(.package(path: "../../Vendor/neutts/runtime"))
+    targetDependencies.append(.product(name: "NeuTTS", package: "runtime"))
+}
 
 let package = Package(
     name: "MagpieCore",
@@ -13,14 +33,13 @@ let package = Package(
             targets: ["MagpieCore"]
         ),
     ],
-    dependencies: [
-        .package(url: "https://github.com/weichsel/ZIPFoundation.git", from: "0.9.21"),
-    ],
+    dependencies: packageDependencies,
     targets: [
         .target(
             name: "MagpieCore",
-            dependencies: [
-                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            dependencies: targetDependencies,
+            resources: [
+                .copy("Resources/NeuTTSVoices"),
             ]
         ),
         .testTarget(

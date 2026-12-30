@@ -25,8 +25,8 @@ NeuTTS Apple runtime built successfully.
 Next steps to enable native NeuTTS synthesis inside Magpie Reader:
 1. Add the local Swift package in project.yml under packages:
      NeuTTS:
-       path: Vendor/neutts/runtime/swift
-2. Add "- package: NeuTTS" under targets.MagpieReader.dependencies (and in Packages/MagpieCore/Package.swift).
+       path: Vendor/neutts/runtime
+2. Add "- package: NeuTTS" under targets.MagpieReader.dependencies (Packages/MagpieCore/Package.swift picks up Vendor/neutts/runtime automatically).
 3. Run: xcodegen generate
 4. In Magpie Reader Settings, save your Hugging Face Read token (after accepting terms on neuphonic/neutts-mini-1) and download NeuTTS Mini 1.
 EOF

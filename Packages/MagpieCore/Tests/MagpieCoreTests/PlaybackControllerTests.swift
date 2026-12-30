@@ -218,4 +218,21 @@ struct PlaybackControllerTests {
         #expect(totalSamples > 0)
         #expect(lastRate > 0)
     }
+
+    @Test func neuTTSRuntimeIsLinkedAndPresetVoicesExist() throws {
+        #expect(NeuTTSSynthesizer.isRuntimeLinked == true)
+        #expect(NeuTTSSynthesizer.runtimeVersion != nil)
+
+        let catalog = NeuTTSVoiceCatalog.shared
+        let zhVoice = try #require(catalog.voice(id: nil, forLanguage: "zh"))
+        let enVoice = try #require(catalog.voice(id: nil, forLanguage: "en"))
+        let jaVoice = try #require(catalog.voice(id: nil, forLanguage: "ja"))
+
+        #expect(zhVoice.id == "lin")
+        #expect(enVoice.id == "nora")
+        #expect(jaVoice.id == "haruka")
+        #expect(FileManager.default.fileExists(atPath: zhVoice.fileURL.path))
+        #expect(FileManager.default.fileExists(atPath: enVoice.fileURL.path))
+        #expect(FileManager.default.fileExists(atPath: jaVoice.fileURL.path))
+    }
 }

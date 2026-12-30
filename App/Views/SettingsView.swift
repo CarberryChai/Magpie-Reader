@@ -43,7 +43,15 @@ struct SettingsView: View {
             } header: {
                 Text("TTS Models")
             } footer: {
-                Text("Local weights run on-device. For NeuTTS models, run scripts/setup_neutts.sh once to link the native runtime XCFramework.")
+                if NeuTTSSynthesizer.isRuntimeLinked {
+                    if let version = NeuTTSSynthesizer.runtimeVersion {
+                        Text("NeuTTS runtime v\(version) linked and ready for on-device synthesis.")
+                    } else {
+                        Text("NeuTTS runtime linked and ready for on-device synthesis.")
+                    }
+                } else {
+                    Text("Local weights run on-device. For NeuTTS models, run scripts/setup_neutts.sh once to link the native runtime XCFramework.")
+                }
             }
 
             Section {
