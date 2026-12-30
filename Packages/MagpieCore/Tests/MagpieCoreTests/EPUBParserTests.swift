@@ -1,0 +1,64 @@
+import Foundation
+import Testing
+@testable import MagpieCore
+
+@Suite("EPUBParser")
+struct EPUBParserTests {
+    @Test func inspectsValidEPUB3AndLoadsChapters() throws {
+        let dir = try TestEPUBFactory.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let epubURL = try TestEPUBFactory.makeSampleEPUB3(in: dir)
+        let parser = EPUBParser()
+
+        let summary = try parser.inspect(at: epubURL)
+        #expect(summary.metadata.title == "Magpie Tales")
+        #expect(summary.metadata.author == "Ada Reader")
+        #expect(summary.metadata.language == "zh-CN")
+        #expect(summary.metadata.coverPath == "OEBPS/images/cover.png")
+        #expect(summary.spinePaths == ["OEBPS/text/ch1.xhtml", "OEBPS/text/ch2.xhtml"])
+        #expect(summary.toc.map(\.title) == ["第一章 清晨", "Chapter Two"])
+        #expect(summary.chapterParagraphCounts == [3, 2])
+
+        let coverData = try parser.extractCoverData(at: epubURL, coverPath: try #require(summary.metadata.coverPath))
+        #expect(coverData == TestEPUBFactory.minimalPNG)
+
+        let chapter1 = try parser.loadChapter(
+            at: epubURL,
+            spinePath: summary.spinePaths[0],
+            chapterIndex: 0,
+            fallbackTitle: "Fallback"
+        )
+        #expect(chapter1.title == "第一章 清晨")
+        #expect(chapter1.paragraphs.count == 3)
+        #expect(chapter1.paragraphs[0].isHeading == true)
+        #expect(chapter1.paragraphs[1].text == "阳光照进房间。窗外的喜鹊叫了两声！")
+        #expect(chapter1.paragraphs[2].text == "She opened the book and started reading.")
+    }
+
+    @Test func fallsBackCleanlyForEPUB2NCXAndMalformedXHTML() throws {
+        let dir = try TestEPUBFactory.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let epubURL = try TestEPUBFactory.makeMalformedEPUB2(in: dir)
+        let parser = EPUBParser()
+
+        let summary = try parser.inspect(at: epubURL)
+        #expect(summary.metadata.title == "Legacy Book")
+        #expect(summary.metadata.author == "Legacy Author")
+        #expect(summary.metadata.coverPath == "cover.png")
+        #expect(summary.toc.map(\.title) == ["Old Chapter 1"])
+
+        let chapter = try parser.loadChapter(
+            at: epubURL,
+            spinePath: summary.spinePaths[0],
+            chapterIndex: 0,
+            fallbackTitle: "Fallback"
+        )
+        #expect(chapter.paragraphs.count == 3)
+        #expect(chapter.paragraphs[0].text == "Heading One")
+        #expect(chapter.paragraphs[0].isHeading == true)
+        #expect(chapter.paragraphs[1].text == "First line after break & entity.")
+        #expect(chapter.paragraphs[2].text == "Nested paragraph “quoted”.")
+    }
+}

@@ -1,0 +1,170 @@
+import Foundation
+import ZIPFoundation
+
+enum TestEPUBFactory {
+    static let minimalPNG = Data([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+        0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+        0x44, 0xAE, 0x42, 0x60, 0x82,
+    ])
+
+    static func makeTempDirectory(prefix: String = "magpie-tests") throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func makeSampleEPUB3(in directory: URL, filename: String = "sample.epub") throws -> URL {
+        let url = directory.appendingPathComponent(filename)
+        try writeArchive(at: url, entries: [
+            ("mimetype", Data("application/epub+zip".utf8), .none),
+            ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8), .deflate),
+            ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package version="3.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:identifier id="uid">urn:uuid:12345678</dc:identifier>
+                    <dc:title>Magpie Tales</dc:title>
+                    <dc:creator>Ada Reader</dc:creator>
+                    <dc:language>zh-CN</dc:language>
+                  </metadata>
+                  <manifest>
+                    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                    <item id="cover" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+                    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="ch1"/>
+                    <itemref idref="ch2"/>
+                  </spine>
+                </package>
+                """.utf8), .deflate),
+            ("OEBPS/nav.xhtml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+                  <body>
+                    <nav epub:type="toc">
+                      <ol>
+                        <li><a href="text/ch1.xhtml">第一章 清晨</a></li>
+                        <li><a href="text/ch2.xhtml">Chapter Two</a></li>
+                      </ol>
+                    </nav>
+                  </body>
+                </html>
+                """.utf8), .deflate),
+            ("OEBPS/images/cover.png", minimalPNG, .none),
+            ("OEBPS/text/ch1.xhtml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                  <head><title>Ignored Head Title</title><style>p { color: black; }</style></head>
+                  <body>
+                    <h1>第一章 清晨</h1>
+                    <p>阳光照进房间。窗外的喜鹊叫了两声！</p>
+                    <p>She opened the book and started reading.</p>
+                  </body>
+                </html>
+                """.utf8), .deflate),
+            ("OEBPS/text/ch2.xhtml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                  <body>
+                    <h1>Chapter Two</h1>
+                    <p>Dr. Smith checked the clock. It was 3.14 seconds past noon.</p>
+                  </body>
+                </html>
+                """.utf8), .deflate),
+        ])
+        return url
+    }
+
+    static func makeMalformedEPUB2(in directory: URL, filename: String = "malformed.epub") throws -> URL {
+        let url = directory.appendingPathComponent(filename)
+        try writeArchive(at: url, entries: [
+            ("mimetype", Data("application/epub+zip".utf8), .none),
+            ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8), .deflate),
+            ("content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package version="2.0" xmlns="http://www.idpf.org/2007/opf">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Legacy Book</dc:title>
+                    <dc:creator>Legacy Author</dc:creator>
+                    <meta name="cover" content="cover-img"/>
+                  </metadata>
+                  <manifest>
+                    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                    <item id="cover-img" href="cover.png" media-type="image/png"/>
+                    <item id="c1" href="chapter1.html" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine toc="ncx">
+                    <itemref idref="c1"/>
+                  </spine>
+                </package>
+                """.utf8), .deflate),
+            ("toc.ncx", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                  <navMap>
+                    <navPoint id="np1" playOrder="1">
+                      <navLabel><text>Old Chapter 1</text></navLabel>
+                      <content src="chapter1.html#top"/>
+                    </navPoint>
+                  </navMap>
+                </ncx>
+                """.utf8), .deflate),
+            ("cover.png", minimalPNG, .none),
+            // Intentionally invalid XML: unclosed <br>, <img>, and &nbsp;
+            ("chapter1.html", Data("""
+                <html>
+                  <head><title>Skip</title></head>
+                  <body>
+                    <h2>Heading&nbsp;One</h2>
+                    <p>First line<br>after break &amp; entity.</p>
+                    <div><img src="cover.png"><p>Nested paragraph &ldquo;quoted&rdquo;.</p></div>
+                  </body>
+                </html>
+                """.utf8), .deflate),
+        ])
+        return url
+    }
+
+    private static func writeArchive(
+        at url: URL,
+        entries: [(String, Data, CompressionMethod)]
+    ) throws {
+        let archive = try Archive(url: url, accessMode: .create)
+        for (path, data, method) in entries {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                compressionMethod: method
+            ) { position, size in
+                let start = Int(position)
+                let end = min(start + size, data.count)
+                return data.subdata(in: start..<end)
+            }
+        }
+    }
+}
