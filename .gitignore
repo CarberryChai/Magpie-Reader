@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+MagpieReader.xcodeproj/
+Vendor/
+*.xcuserdatad
+*.xcworkspace
