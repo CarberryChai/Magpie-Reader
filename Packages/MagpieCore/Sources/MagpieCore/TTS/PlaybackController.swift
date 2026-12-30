@@ -171,6 +171,14 @@ public final class PlaybackController {
         await audioOutput.setRate(clamped)
     }
 
+    public func selectVoice(_ voiceID: String?) async {
+        let runtime = models.activeModel.runtime
+        models.setSelectedVoice(voiceID, for: runtime)
+        if state == .playing, let bookID = activeBookID, let position = activePosition {
+            await play(bookID: bookID, from: position, sentenceIndex: activeSentenceIndex)
+        }
+    }
+
     public func unloadEngine() async {
         await stop()
         if let synth = activeSynthesizer {
@@ -206,6 +214,7 @@ public final class PlaybackController {
         state = .playing
         let chunker = self.chunker
         let audio = self.audioOutput
+        let voiceID = models.selectedVoiceID(for: synthesizer.runtime)
 
         playbackTask = Task { [weak self] in
             guard let self else { return }
@@ -236,6 +245,7 @@ public final class PlaybackController {
                         currentChunks = try await Self.collectChunks(
                             synthesizer: synthesizer,
                             text: item.span.text,
+                            voiceID: voiceID,
                             language: language
                         )
                     }
@@ -246,6 +256,7 @@ public final class PlaybackController {
                             try await Self.collectChunks(
                                 synthesizer: synthesizer,
                                 text: nextText,
+                                voiceID: voiceID,
                                 language: language
                             )
                         }
@@ -337,6 +348,7 @@ public final class PlaybackController {
     private nonisolated static func collectChunks(
         synthesizer: any TTSSynthesizer,
         text: String,
+        voiceID: String?,
         language: String?
     ) async throws -> [AudioChunk] {
         var chunks: [AudioChunk] = []
@@ -352,7 +364,7 @@ public final class PlaybackController {
             mergedRate = nil
         }
 
-        for try await chunk in synthesizer.synthesizeStream(text: text, voiceID: nil, language: language) {
+        for try await chunk in synthesizer.synthesizeStream(text: text, voiceID: voiceID, language: language) {
             try Task.checkCancellation()
             guard !chunk.samples.isEmpty else { continue }
             if let rate = mergedRate, rate != chunk.sampleRate {

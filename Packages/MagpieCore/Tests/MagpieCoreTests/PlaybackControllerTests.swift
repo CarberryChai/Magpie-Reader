@@ -234,5 +234,56 @@ struct PlaybackControllerTests {
         #expect(FileManager.default.fileExists(atPath: zhVoice.fileURL.path))
         #expect(FileManager.default.fileExists(atPath: enVoice.fileURL.path))
         #expect(FileManager.default.fileExists(atPath: jaVoice.fileURL.path))
+        #expect(catalog.allVoiceOptions().count == 20)
+    }
+
+    @Test func persistsAndForwardsSelectedVoiceID() async throws {
+        final class RecordingVoiceSynthesizer: TTSSynthesizer {
+            let runtime: TTSRuntimeKind = .system
+            let recorded = Mutex<[String?]>([])
+            func load(modelDirectory: URL?) async throws {}
+            func unload() async {}
+            func synthesizeStream(text: String, voiceID: String?, language: String?) -> AsyncThrowingStream<AudioChunk, Error> {
+                recorded.withLock { $0.append(voiceID) }
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(AudioChunk(samples: [0.1, 0.2], sampleRate: 24_000))
+                    continuation.finish()
+                }
+            }
+        }
+
+        let dir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-voice-select")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sourceEPUB = try TestEPUBFactory.makeSampleEPUB3(in: dir)
+        let library = LibraryStore(storageDirectory: dir.appendingPathComponent("Lib", isDirectory: true))
+        let book = try await library.importBook(from: sourceEPUB)
+
+        let modelsDir = dir.appendingPathComponent("ModelsRoot", isDirectory: true)
+        let models = ModelRegistryStore(storageDirectory: modelsDir, tokenStore: InMemoryTokenStore())
+        models.setSelectedVoice("jun", for: .neuTTS)
+        #expect(models.selectedVoiceID(for: .neuTTS) == "jun")
+        #expect(models.availableVoices(for: .neuTTS).count == 20)
+
+        let synth = RecordingVoiceSynthesizer()
+        let controller = PlaybackController(
+            library: library,
+            models: models,
+            audioOutput: MockAudioOutput(),
+            synthesizerFactory: { _ in synth }
+        )
+
+        await controller.selectVoice("custom.system.voice")
+        #expect(models.selectedVoiceID(for: .system) == "custom.system.voice")
+
+        let reloaded = ModelRegistryStore(storageDirectory: modelsDir, tokenStore: InMemoryTokenStore())
+        #expect(reloaded.selectedVoiceID(for: .neuTTS) == "jun")
+        #expect(reloaded.selectedVoiceID(for: .system) == "custom.system.voice")
+
+        await controller.play(bookID: book.id, from: ReadingPosition(chapterIndex: 1, paragraphIndex: 1))
+        await Self.waitUntilIdle(controller)
+        let captured = synth.recorded.withLock { $0 }
+        #expect(!captured.isEmpty)
+        #expect(captured.allSatisfy { $0 == "custom.system.voice" })
     }
 }

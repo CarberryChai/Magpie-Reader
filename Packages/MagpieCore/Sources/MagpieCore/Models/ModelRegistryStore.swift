@@ -7,6 +7,7 @@ public final class ModelRegistryStore {
     public private(set) var catalog: [TTSModelDescriptor] = DefaultModelCatalog.all
     public private(set) var states: [String: ModelInstallState] = [:]
     public private(set) var activeModelID: String = DefaultModelCatalog.systemSpeechID
+    public private(set) var selectedVoices: [String: String] = [:]
     public private(set) var hasHuggingFaceToken: Bool = false
     public private(set) var lastError: String?
 
@@ -23,6 +24,7 @@ public final class ModelRegistryStore {
     private struct PersistedState: Codable {
         var activeModelID: String
         var customModels: [TTSModelDescriptor]
+        var selectedVoices: [String: String]?
     }
 
     public init(
@@ -44,6 +46,29 @@ public final class ModelRegistryStore {
 
     public var activeModel: TTSModelDescriptor {
         catalog.first { $0.id == activeModelID } ?? DefaultModelCatalog.systemSpeech
+    }
+
+    public func selectedVoiceID(for runtime: TTSRuntimeKind) -> String? {
+        selectedVoices[runtime.rawValue]
+    }
+
+    public func setSelectedVoice(_ voiceID: String?, for runtime: TTSRuntimeKind) {
+        let trimmed = voiceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value = trimmed, !value.isEmpty {
+            selectedVoices[runtime.rawValue] = value
+        } else {
+            selectedVoices.removeValue(forKey: runtime.rawValue)
+        }
+        savePersistedState()
+    }
+
+    public func availableVoices(for runtime: TTSRuntimeKind) -> [TTSVoiceOption] {
+        switch runtime {
+        case .neuTTS:
+            NeuTTSVoiceCatalog.shared.allVoiceOptions()
+        case .system:
+            SystemTTSSynthesizer.availableVoiceOptions()
+        }
     }
 
     public func state(for modelID: String) -> ModelInstallState {
@@ -351,13 +376,18 @@ public final class ModelRegistryStore {
             !DefaultModelCatalog.all.contains(where: { $0.id == custom.id })
         }
         activeModelID = persisted.activeModelID
+        selectedVoices = persisted.selectedVoices ?? [:]
     }
 
     private func savePersistedState() {
         let custom = catalog.filter { item in
             !DefaultModelCatalog.all.contains(where: { $0.id == item.id })
         }
-        let persisted = PersistedState(activeModelID: activeModelID, customModels: custom)
+        let persisted = PersistedState(
+            activeModelID: activeModelID,
+            customModels: custom,
+            selectedVoices: selectedVoices
+        )
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

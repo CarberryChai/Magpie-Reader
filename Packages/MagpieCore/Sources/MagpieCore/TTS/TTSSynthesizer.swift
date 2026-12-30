@@ -1,5 +1,17 @@
 import Foundation
 
+public struct TTSVoiceOption: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let language: String
+
+    public init(id: String, name: String, language: String) {
+        self.id = id
+        self.name = name
+        self.language = language
+    }
+}
+
 public struct WordTiming: Equatable, Sendable {
     public let range: Range<Int>
     public let startTime: TimeInterval

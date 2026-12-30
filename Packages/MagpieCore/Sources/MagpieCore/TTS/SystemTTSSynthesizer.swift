@@ -6,6 +6,38 @@ public final class SystemTTSSynthesizer: TTSSynthesizer {
 
     public init() {}
 
+    public static func availableVoiceOptions() -> [TTSVoiceOption] {
+        var seen: Set<String> = []
+        let filtered = AVSpeechSynthesisVoice.speechVoices().filter { voice in
+            guard !seen.contains(voice.identifier) else { return false }
+            let lang = voice.language.lowercased()
+            let keep = lang.hasPrefix("zh") || lang.hasPrefix("en") || lang.hasPrefix("ja") || lang.hasPrefix("ko")
+            if keep {
+                seen.insert(voice.identifier)
+            }
+            return keep
+        }
+
+        let priority: (String) -> Int = { lang in
+            let lower = lang.lowercased()
+            if lower.hasPrefix("zh") { return 0 }
+            if lower.hasPrefix("en") { return 1 }
+            if lower.hasPrefix("ja") { return 2 }
+            if lower.hasPrefix("ko") { return 3 }
+            return 10
+        }
+
+        return filtered
+            .sorted { lhs, rhs in
+                let lp = priority(lhs.language)
+                let rp = priority(rhs.language)
+                if lp != rp { return lp < rp }
+                if lhs.language != rhs.language { return lhs.language < rhs.language }
+                return lhs.name < rhs.name
+            }
+            .map { TTSVoiceOption(id: $0.identifier, name: "\($0.name) (\($0.language))", language: $0.language) }
+    }
+
     public func load(modelDirectory: URL?) async throws {
         // Built-in AVSpeechSynthesizer needs no external weights.
     }

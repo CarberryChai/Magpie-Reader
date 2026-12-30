@@ -81,6 +81,34 @@ public struct NeuTTSVoiceCatalog: Sendable {
         }
         return voices["nora"] ?? voices.values.sorted(by: { $0.id < $1.id }).first
     }
+
+    public func allVoiceOptions() -> [TTSVoiceOption] {
+        let languageLabels: [String: String] = [
+            "zh": "中文",
+            "en": "English",
+            "ja": "日本語",
+            "ko": "한국어",
+            "fr": "Français",
+            "de": "Deutsch",
+            "es": "Español",
+            "it": "Italiano",
+            "pt": "Português",
+        ]
+        let priority: [String: Int] = ["zh": 0, "en": 1, "ja": 2, "ko": 3]
+        return voices.values
+            .sorted { lhs, rhs in
+                let lp = priority[lhs.language] ?? 10
+                let rp = priority[rhs.language] ?? 10
+                if lp != rp { return lp < rp }
+                if lhs.language != rhs.language { return lhs.language < rhs.language }
+                return lhs.id < rhs.id
+            }
+            .map { voice in
+                let langLabel = languageLabels[voice.language] ?? voice.language.uppercased()
+                let title = voice.id.prefix(1).uppercased() + voice.id.dropFirst()
+                return TTSVoiceOption(id: voice.id, name: "\(title) (\(langLabel))", language: voice.language)
+            }
+    }
 }
 
 public actor NeuTTSSynthesizer: TTSSynthesizer {
