@@ -865,13 +865,18 @@ public struct EPUBParser: Sendable {
     }
 
     private final class NCXXMLDelegate: NSObject, XMLParserDelegate {
+        private struct NavFrame {
+            var label = ""
+            var src: String?
+            var emitted = false
+        }
+
         let baseDirectory: String
         let chapterIndexByPath: [String: Int]
         var entries: [TOCEntry] = []
 
         private var inNavLabelText = false
-        private var currentLabel = ""
-        private var currentSrc: String?
+        private var navStack: [NavFrame] = []
         private var seenChapters: Set<Int> = []
 
         init(baseDirectory: String, chapterIndexByPath: [String: Int]) {
@@ -889,20 +894,25 @@ public struct EPUBParser: Sendable {
             let name = localName(elementName)
             switch name {
             case "navpoint":
-                currentLabel = ""
-                currentSrc = nil
+                navStack.append(NavFrame())
             case "text":
                 inNavLabelText = true
             case "content":
-                currentSrc = attributeDict["src"]
+                guard !navStack.isEmpty else { return }
+                let lastIndex = navStack.count - 1
+                navStack[lastIndex].src = attributeDict["src"]
+                if !navStack[lastIndex].label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    emitIfReady(frame: navStack[lastIndex])
+                    navStack[lastIndex].emitted = true
+                }
             default:
                 break
             }
         }
 
         func parser(_ parser: XMLParser, foundCharacters string: String) {
-            if inNavLabelText {
-                currentLabel.append(string)
+            if inNavLabelText, !navStack.isEmpty {
+                navStack[navStack.count - 1].label.append(string)
             }
         }
 
@@ -917,20 +927,24 @@ public struct EPUBParser: Sendable {
             case "text":
                 inNavLabelText = false
             case "navpoint":
-                if let src = currentSrc {
-                    let resolved = EPUBParser.resolvePath(href: src, baseDirectory: baseDirectory)
-                    let label = EPUBParser.normalizeWhitespace(currentLabel)
-                    if let chapterIndex = chapterIndexByPath[resolved],
-                       !label.isEmpty,
-                       !seenChapters.contains(chapterIndex) {
-                        seenChapters.insert(chapterIndex)
-                        entries.append(TOCEntry(id: "ncx-\(chapterIndex)", title: label, chapterIndex: chapterIndex))
-                    }
+                guard let frame = navStack.popLast() else { return }
+                if !frame.emitted {
+                    emitIfReady(frame: frame)
                 }
-                currentLabel = ""
-                currentSrc = nil
             default:
                 break
+            }
+        }
+
+        private func emitIfReady(frame: NavFrame) {
+            guard !frame.emitted, let src = frame.src else { return }
+            let resolved = EPUBParser.resolvePath(href: src, baseDirectory: baseDirectory)
+            let label = EPUBParser.normalizeWhitespace(frame.label)
+            if let chapterIndex = chapterIndexByPath[resolved],
+               !label.isEmpty,
+               !seenChapters.contains(chapterIndex) {
+                seenChapters.insert(chapterIndex)
+                entries.append(TOCEntry(id: "ncx-\(chapterIndex)", title: label, chapterIndex: chapterIndex))
             }
         }
     }

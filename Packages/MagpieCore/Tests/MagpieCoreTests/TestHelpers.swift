@@ -215,6 +215,64 @@ enum TestEPUBFactory {
         return url
     }
 
+    static func makeNestedNCXEPUB2(in directory: URL, filename: String = "nested-ncx.epub") throws -> URL {
+        let url = directory.appendingPathComponent(filename)
+        try writeArchive(at: url, entries: [
+            ("mimetype", Data("application/epub+zip".utf8), .none),
+            ("META-INF/container.xml", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>
+                """.utf8), .deflate),
+            ("OEBPS/content.opf", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <package version="2.0" xmlns="http://www.idpf.org/2007/opf">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Nested NCX Book</dc:title>
+                    <dc:creator>Test Author</dc:creator>
+                  </metadata>
+                  <manifest>
+                    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                    <item id="p1" href="part1.html" media-type="application/xhtml+xml"/>
+                    <item id="c1" href="ch1.html" media-type="application/xhtml+xml"/>
+                    <item id="c2" href="ch2.html" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine toc="ncx">
+                    <itemref idref="p1"/>
+                    <itemref idref="c1"/>
+                    <itemref idref="c2"/>
+                  </spine>
+                </package>
+                """.utf8), .deflate),
+            ("OEBPS/toc.ncx", Data("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+                  <navMap>
+                    <navPoint id="np1" playOrder="1">
+                      <navLabel><text>Part I</text></navLabel>
+                      <content src="part1.html#top"/>
+                      <navPoint id="np2" playOrder="2">
+                        <navLabel><text>Chapter 1</text></navLabel>
+                        <content src="ch1.html"/>
+                      </navPoint>
+                      <navPoint id="np3" playOrder="3">
+                        <navLabel><text>Chapter 2</text></navLabel>
+                        <content src="ch2.html"/>
+                      </navPoint>
+                    </navPoint>
+                  </navMap>
+                </ncx>
+                """.utf8), .deflate),
+            ("OEBPS/part1.html", Data("<html><body><h1>Part I</h1></body></html>".utf8), .deflate),
+            ("OEBPS/ch1.html", Data("<html><body><p>First chapter.</p></body></html>".utf8), .deflate),
+            ("OEBPS/ch2.html", Data("<html><body><p>Second chapter.</p></body></html>".utf8), .deflate),
+        ])
+        return url
+    }
+
     private static func writeArchive(
         at url: URL,
         entries: [(String, Data, CompressionMethod)]

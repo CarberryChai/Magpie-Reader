@@ -38,7 +38,6 @@ struct ReaderView: View {
     @State private var isChromeVisible = true
     @State private var viewportHeight: CGFloat = 600
     @State private var didInitializePosition = false
-    @State private var didAutoSkipEmptyOpening = false
 
     @FocusState private var isReaderFocused: Bool
 
@@ -239,11 +238,19 @@ struct ReaderView: View {
                 } description: {
                     Text("This page appears to contain only images or formatting.")
                 } actions: {
-                    if (book?.totalChapters ?? 0) > currentChapterIndex + 1 {
-                        Button("Next Chapter") {
-                            moveChapter(by: 1, startAtEnd: false)
+                    HStack(spacing: 12) {
+                        if book?.previousReadableChapterIndex(before: currentChapterIndex) != nil {
+                            Button("Previous Chapter") {
+                                moveChapter(by: -1, startAtEnd: true)
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.borderedProminent)
+                        if book?.nextReadableChapterIndex(after: currentChapterIndex) != nil {
+                            Button("Next Chapter") {
+                                moveChapter(by: 1, startAtEnd: false)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
                     }
                 }
                 .foregroundStyle(theme.ink, theme.secondaryInk)
@@ -435,17 +442,21 @@ struct ReaderView: View {
     }
 
     private var canTurnBackward: Bool {
-        currentPageIndex > 0 || currentChapterIndex > 0
+        currentPageIndex > 0 || (book?.previousReadableChapterIndex(before: currentChapterIndex) != nil)
     }
 
     private var canTurnForward: Bool {
-        currentPageIndex + 1 < pages.count || currentChapterIndex + 1 < (book?.totalChapters ?? 0)
+        currentPageIndex + 1 < pages.count || (book?.nextReadableChapterIndex(after: currentChapterIndex) != nil)
     }
 
     // MARK: - Page turning & animation
 
     private func turnPageForward() {
-        guard !isAnimatingFlip, let fromPage = currentPage else { return }
+        guard !isAnimatingFlip else { return }
+        guard let fromPage = currentPage else {
+            moveChapter(by: 1, startAtEnd: false)
+            return
+        }
         if currentPageIndex + 1 < pages.count {
             let nextIndex = currentPageIndex + 1
             let toPage = pages[nextIndex]
@@ -460,15 +471,19 @@ struct ReaderView: View {
                 targetChapter: chapter,
                 targetPages: pages
             )
-        } else if let book, currentChapterIndex + 1 < book.totalChapters {
+        } else if book?.nextReadableChapterIndex(after: currentChapterIndex) != nil {
             Task {
-                await turnAcrossChapter(to: currentChapterIndex + 1, direction: .forward, fromPage: fromPage)
+                await turnAcrossChapter(from: currentChapterIndex, direction: .forward, fromPage: fromPage)
             }
         }
     }
 
     private func turnPageBackward() {
-        guard !isAnimatingFlip, let fromPage = currentPage else { return }
+        guard !isAnimatingFlip else { return }
+        guard let fromPage = currentPage else {
+            moveChapter(by: -1, startAtEnd: true)
+            return
+        }
         if currentPageIndex > 0 {
             let prevIndex = currentPageIndex - 1
             let toPage = pages[prevIndex]
@@ -483,53 +498,60 @@ struct ReaderView: View {
                 targetChapter: chapter,
                 targetPages: pages
             )
-        } else if currentChapterIndex > 0 {
+        } else if book?.previousReadableChapterIndex(before: currentChapterIndex) != nil {
             Task {
-                await turnAcrossChapter(to: currentChapterIndex - 1, direction: .backward, fromPage: fromPage)
+                await turnAcrossChapter(from: currentChapterIndex, direction: .backward, fromPage: fromPage)
             }
         }
     }
 
     private func turnAcrossChapter(
-        to targetChapterIndex: Int,
+        from startChapterIndex: Int,
         direction: PageTurnDirection,
         fromPage: ReaderPage
     ) async {
-        guard let nextChapter = try? await library.loadChapter(bookID: bookID, chapterIndex: targetChapterIndex) else {
+        guard let book else { return }
+        var cursor = startChapterIndex
+
+        while let targetChapterIndex = direction == .forward
+            ? book.nextReadableChapterIndex(after: cursor)
+            : book.previousReadableChapterIndex(before: cursor)
+        {
+            cursor = targetChapterIndex
+            guard let nextChapter = try? await library.loadChapter(bookID: bookID, chapterIndex: targetChapterIndex),
+                  !nextChapter.paragraphs.isEmpty else {
+                continue
+            }
+            let nextPages = ChapterPaginator.paginate(
+                chapter: nextChapter,
+                pageSize: textAreaSize,
+                appearance: appearance
+            )
+            guard !nextPages.isEmpty else {
+                continue
+            }
+
+            let targetPageIndex = direction == .forward ? 0 : nextPages.count - 1
+            let toPage = nextPages[targetPageIndex]
+            let transition = direction == .forward
+                ? FlipTransitionState(
+                    basePage: toPage,
+                    turningPage: fromPage,
+                    direction: .forward,
+                    targetChapterIndex: targetChapterIndex,
+                    targetPageIndex: targetPageIndex
+                )
+                : FlipTransitionState(
+                    basePage: fromPage,
+                    turningPage: toPage,
+                    direction: .backward,
+                    targetChapterIndex: targetChapterIndex,
+                    targetPageIndex: targetPageIndex
+                )
+
+            animateFlip(transition, targetChapter: nextChapter, targetPages: nextPages)
             return
         }
-        let nextPages = ChapterPaginator.paginate(
-            chapter: nextChapter,
-            pageSize: textAreaSize,
-            appearance: appearance
-        )
-        guard !nextPages.isEmpty else {
-            chapter = nextChapter
-            pages = []
-            currentChapterIndex = targetChapterIndex
-            currentPageIndex = 0
-            return
-        }
-
-        let targetPageIndex = direction == .forward ? 0 : nextPages.count - 1
-        let toPage = nextPages[targetPageIndex]
-        let transition = direction == .forward
-            ? FlipTransitionState(
-                basePage: toPage,
-                turningPage: fromPage,
-                direction: .forward,
-                targetChapterIndex: targetChapterIndex,
-                targetPageIndex: targetPageIndex
-            )
-            : FlipTransitionState(
-                basePage: fromPage,
-                turningPage: toPage,
-                direction: .backward,
-                targetChapterIndex: targetChapterIndex,
-                targetPageIndex: targetPageIndex
-            )
-
-        animateFlip(transition, targetChapter: nextChapter, targetPages: nextPages)
     }
 
     private func animateFlip(
@@ -569,36 +591,59 @@ struct ReaderView: View {
 
     // MARK: - Loading & Reflow
 
-    private func loadCurrentChapter(initialAnchor: PageAnchor? = nil, startAtEnd: Bool = false) async {
+    private func loadCurrentChapter(
+        initialAnchor: PageAnchor? = nil,
+        startAtEnd: Bool = false,
+        searchDirection: Int = 1
+    ) async {
         loadError = nil
         do {
             let loaded = try await library.loadChapter(bookID: bookID, chapterIndex: currentChapterIndex)
-            if loaded.paragraphs.isEmpty,
-               !didAutoSkipEmptyOpening,
-               let book,
-               book.progress == 0,
-               currentChapterIndex + 1 < book.totalChapters {
-                didAutoSkipEmptyOpening = true
-                for nextIndex in (currentChapterIndex + 1)..<book.totalChapters {
-                    let candidate = try await library.loadChapter(bookID: bookID, chapterIndex: nextIndex)
+            if loaded.paragraphs.isEmpty, let book {
+                let forward = currentChapterIndex + 1 < book.totalChapters
+                    ? Array((currentChapterIndex + 1)..<book.totalChapters)
+                    : []
+                let backward = currentChapterIndex > 0
+                    ? Array((0..<currentChapterIndex).reversed())
+                    : []
+                let candidates = searchDirection >= 0 ? (forward + backward) : (backward + forward)
+                let hasCounts = book.chapterParagraphCounts.count == book.totalChapters
+
+                for candidateIndex in candidates {
+                    if hasCounts && book.chapterParagraphCounts[candidateIndex] == 0 {
+                        continue
+                    }
+                    let candidate = try await library.loadChapter(bookID: bookID, chapterIndex: candidateIndex)
                     if !candidate.paragraphs.isEmpty {
                         chapter = candidate
-                        currentChapterIndex = nextIndex
-                        pages = ChapterPaginator.paginate(
+                        currentChapterIndex = candidateIndex
+                        let newPages = ChapterPaginator.paginate(
                             chapter: candidate,
                             pageSize: textAreaSize,
                             appearance: appearance
                         )
-                        currentPageIndex = 0
-                        library.updatePosition(
-                            ReadingPosition(chapterIndex: nextIndex, paragraphIndex: 0),
-                            for: bookID
-                        )
+                        pages = newPages
+                        currentPageIndex = startAtEnd ? max(0, newPages.count - 1) : 0
+                        if let anchor = newPages.indices.contains(currentPageIndex) ? newPages[currentPageIndex].anchor : nil {
+                            library.updatePosition(
+                                ReadingPosition(
+                                    chapterIndex: candidateIndex,
+                                    paragraphIndex: anchor.paragraphIndex,
+                                    charOffset: anchor.charOffset
+                                ),
+                                for: bookID
+                            )
+                        } else {
+                            library.updatePosition(
+                                ReadingPosition(chapterIndex: candidateIndex, paragraphIndex: 0),
+                                for: bookID
+                            )
+                        }
                         return
                     }
                 }
             }
-            didAutoSkipEmptyOpening = true
+
             chapter = loaded
             let newPages = ChapterPaginator.paginate(
                 chapter: loaded,
@@ -668,13 +713,17 @@ struct ReaderView: View {
     }
 
     private func moveChapter(by delta: Int, startAtEnd: Bool) {
-        guard let book else { return }
-        let target = currentChapterIndex + delta
-        guard target >= 0 && target < book.totalChapters else { return }
+        guard let book, book.totalChapters > 0 else { return }
+        let resolved: Int? = delta >= 0
+            ? book.nextReadableChapterIndex(after: currentChapterIndex)
+            : book.previousReadableChapterIndex(before: currentChapterIndex)
+        let fallback = min(max(currentChapterIndex + delta, 0), book.totalChapters - 1)
+        let target = resolved ?? fallback
+        guard target != currentChapterIndex else { return }
         currentChapterIndex = target
         library.updatePosition(ReadingPosition(chapterIndex: target, paragraphIndex: 0), for: bookID)
         Task {
-            await loadCurrentChapter(startAtEnd: startAtEnd)
+            await loadCurrentChapter(startAtEnd: startAtEnd, searchDirection: delta >= 0 ? 1 : -1)
         }
     }
 

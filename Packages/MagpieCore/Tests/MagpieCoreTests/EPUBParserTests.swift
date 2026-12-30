@@ -96,4 +96,15 @@ struct EPUBParserTests {
         )
         #expect(ch2.paragraphs.map(\.text) == ["这是中文编码测试。"])
     }
+
+    @Test func preservesNestedNCXNavPointsInOrder() throws {
+        let dir = try TestEPUBFactory.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let epubURL = try TestEPUBFactory.makeNestedNCXEPUB2(in: dir)
+        let summary = try EPUBParser().inspect(at: epubURL)
+
+        #expect(summary.toc.map(\.title) == ["Part I", "Chapter 1", "Chapter 2"])
+        #expect(summary.toc.map(\.chapterIndex) == [0, 1, 2])
+    }
 }

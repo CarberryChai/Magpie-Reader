@@ -69,6 +69,43 @@ public struct BookRecord: Identifiable, Codable, Equatable, Sendable {
         chapterParagraphCounts.firstIndex(where: { $0 > 0 }) ?? 0
     }
 
+    public func nextReadableChapterIndex(after index: Int) -> Int? {
+        let start = max(index + 1, 0)
+        guard start < totalChapters else { return nil }
+        guard chapterParagraphCounts.count == totalChapters else {
+            return start
+        }
+        for candidate in start..<totalChapters where chapterParagraphCounts[candidate] > 0 {
+            return candidate
+        }
+        return nil
+    }
+
+    public func previousReadableChapterIndex(before index: Int) -> Int? {
+        let upper = min(index, totalChapters)
+        guard upper > 0 else { return nil }
+        guard chapterParagraphCounts.count == totalChapters else {
+            return upper - 1
+        }
+        for candidate in (0..<upper).reversed() where chapterParagraphCounts[candidate] > 0 {
+            return candidate
+        }
+        return nil
+    }
+
+    public func nearestReadableChapterIndex(from index: Int, preferForward: Bool = true) -> Int? {
+        guard totalChapters > 0 else { return nil }
+        let clamped = min(max(index, 0), totalChapters - 1)
+        if chapterParagraphCounts.count != totalChapters || chapterParagraphCounts[clamped] > 0 {
+            return clamped
+        }
+        if preferForward {
+            return nextReadableChapterIndex(after: clamped) ?? previousReadableChapterIndex(before: clamped)
+        } else {
+            return previousReadableChapterIndex(before: clamped) ?? nextReadableChapterIndex(after: clamped)
+        }
+    }
+
     public func computeProgress(for position: ReadingPosition) -> Double {
         let total = totalParagraphs
         guard total > 0 else { return 0 }

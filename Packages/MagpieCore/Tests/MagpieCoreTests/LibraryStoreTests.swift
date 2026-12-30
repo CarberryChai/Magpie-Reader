@@ -75,4 +75,25 @@ struct LibraryStoreTests {
         #expect(imported.position == ReadingPosition(chapterIndex: 1, paragraphIndex: 0))
         #expect(imported.progress == 0.0)
     }
+
+    @Test func navigatesAroundInteriorEmptyChapters() {
+        let book = BookRecord(
+            title: "Dividers",
+            author: "Author",
+            epubFilename: "dividers.epub",
+            spinePaths: ["c0.html", "c1.html", "c2.html", "c3.html", "c4.html"],
+            chapterParagraphCounts: [2, 0, 3, 0, 2],
+            toc: []
+        )
+
+        #expect(book.nextReadableChapterIndex(after: 0) == 2)
+        #expect(book.nextReadableChapterIndex(after: 2) == 4)
+        #expect(book.nextReadableChapterIndex(after: 4) == nil)
+        #expect(book.previousReadableChapterIndex(before: 4) == 2)
+        #expect(book.previousReadableChapterIndex(before: 2) == 0)
+        #expect(book.previousReadableChapterIndex(before: 0) == nil)
+        #expect(book.nearestReadableChapterIndex(from: 1, preferForward: true) == 2)
+        #expect(book.nearestReadableChapterIndex(from: 1, preferForward: false) == 0)
+        #expect(book.nearestReadableChapterIndex(from: 2, preferForward: true) == 2)
+    }
 }
