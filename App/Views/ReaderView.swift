@@ -35,6 +35,8 @@ struct ReaderView: View {
     @State private var loadError: String?
     @State private var isTOCPresented = false
     @State private var isAppearancePresented = false
+    @State private var isChromeVisible = true
+    @State private var viewportHeight: CGFloat = 600
     @State private var didInitializePosition = false
     @State private var didAutoSkipEmptyOpening = false
 
@@ -64,20 +66,31 @@ struct ReaderView: View {
 
             readerStage
 
-            if let book {
+            if let book, isChromeVisible {
                 ReaderPlaybackBar(
                     bookID: bookID,
                     fallbackPosition: currentReadingPosition,
                     activeModelName: models.activeModel.name,
+                    runtime: models.activeModel.runtime,
                     bookProgress: book.progress,
                     theme: theme
                 )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: isChromeVisible)
         .preferredColorScheme(theme.colorScheme)
-        .navigationTitle(chapter?.title ?? book?.title ?? "Reader")
+        .navigationTitle(isChromeVisible ? (chapter?.title ?? book?.title ?? "Reader") : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(isChromeVisible ? .visible : .hidden, for: .navigationBar)
+        #else
+        .toolbar(isChromeVisible ? .visible : .hidden, for: .windowToolbar)
+        .background(
+            CommandTapMonitor {
+                toggleChrome()
+            }
+        )
         #endif
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
@@ -149,6 +162,12 @@ struct ReaderView: View {
         }
         .onKeyPress(.rightArrow) {
             turnPageForward()
+            return .handled
+        }
+        .onKeyPress(.space) {
+            Task {
+                await playback.togglePlayPause(bookID: bookID, fallbackPosition: currentReadingPosition)
+            }
             return .handled
         }
         .onChange(of: isAppearancePresented) { _, presented in
@@ -224,10 +243,17 @@ struct ReaderView: View {
                     pageContentContainer
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
-                        .gesture(horizontalSwipeGesture)
+                        .gesture(readerSwipeGesture)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { newHeight in
+                            viewportHeight = newHeight
+                        }
 
-                    // Left/right edge navigation zones.
+                    #if os(iOS)
+                    // Left/right screen-edge tap zones for iOS page turning.
                     edgeNavigationOverlay
+                    #endif
                 }
             }
         } else {
@@ -241,7 +267,7 @@ struct ReaderView: View {
     private var pageContentContainer: some View {
         let horizontalPadding: CGFloat = 28
         let topPadding: CGFloat = 18
-        let bottomPadding: CGFloat = 104
+        let bottomPadding: CGFloat = isChromeVisible ? 104 : 18
 
         return VStack(spacing: 0) {
             ZStack {
@@ -322,26 +348,17 @@ struct ReaderView: View {
         ZStack(alignment: .leading) {
             PaperBackgroundView(theme: theme)
 
-            // Subtle book spine edge shadow on the left margin.
-            LinearGradient(
-                colors: [theme.spineShadow, Color.clear],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: 14)
-            .allowsHitTesting(false)
-
             VStack(alignment: .leading, spacing: CGFloat(appearance.paragraphSpacing)) {
                 ForEach(page.slices) { slice in
-                    let isActive = playback.activeBookID == bookID
+                    let isActiveParagraph = playback.activeBookID == bookID
                         && playback.activePosition?.chapterIndex == slice.chapterIndex
                         && playback.activePosition?.paragraphIndex == slice.paragraphIndex
                     SliceRowView(
                         slice: slice,
                         appearance: appearance,
                         theme: theme,
-                        isActive: isActive,
-                        activeSentenceRange: isActive ? playback.activeSentenceRange : nil
+                        isActive: isActiveParagraph,
+                        activeSentenceRange: isActiveParagraph ? playback.activeSentenceRange : nil
                     ) {
                         handleSliceTap(slice)
                     }
@@ -353,9 +370,8 @@ struct ReaderView: View {
         .clipped()
     }
 
-    @ViewBuilder
+    #if os(iOS)
     private var edgeNavigationOverlay: some View {
-        #if os(iOS)
         GeometryReader { proxy in
             let edgeWidth = max(56, proxy.size.width * 0.24)
             HStack {
@@ -371,39 +387,40 @@ struct ReaderView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { turnPageForward() }
             }
-            .padding(.bottom, 108)
+            .padding(.bottom, isChromeVisible ? 108 : 36)
         }
-        #else
-        HStack {
-            EdgeTurnButton(direction: .backward, theme: theme) {
-                turnPageBackward()
-            }
-            .disabled(!canTurnBackward)
-
-            Spacer()
-
-            EdgeTurnButton(direction: .forward, theme: theme) {
-                turnPageForward()
-            }
-            .disabled(!canTurnForward)
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 100)
-        #endif
     }
+    #endif
 
-    private var horizontalSwipeGesture: some Gesture {
+    private var readerSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 24, coordinateSpace: .local)
             .onEnded { value in
                 let horizontal = value.translation.width
-                let vertical = abs(value.translation.height)
-                guard abs(horizontal) > max(42, vertical * 1.4) else { return }
+                let vertical = value.translation.height
+
+                #if os(iOS)
+                // Swipe up from the bottom edge toggles immersive chrome visibility.
+                if value.startLocation.y >= max(0, viewportHeight - 130),
+                   vertical < -32,
+                   abs(vertical) > abs(horizontal) * 1.4 {
+                    toggleChrome()
+                    return
+                }
+                #endif
+
+                guard abs(horizontal) > max(42, abs(vertical) * 1.4) else { return }
                 if horizontal < 0 {
                     turnPageForward()
                 } else {
                     turnPageBackward()
                 }
             }
+    }
+
+    private func toggleChrome() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isChromeVisible.toggle()
+        }
     }
 
     private var canTurnBackward: Bool {
@@ -656,10 +673,32 @@ struct ReaderView: View {
             paragraphIndex: slice.paragraphIndex,
             charOffset: slice.charRange.lowerBound
         )
+
+        if sliceContainsActiveSentence(slice) {
+            Task {
+                await playback.togglePlayPause(bookID: bookID, fallbackPosition: position)
+            }
+            return
+        }
+
         library.updatePosition(position, for: bookID)
         Task {
             await playback.play(bookID: bookID, from: position, sentenceIndex: 0)
         }
+    }
+
+    private func sliceContainsActiveSentence(_ slice: PageParagraphSlice) -> Bool {
+        guard playback.activeBookID == bookID,
+              playback.state.isActive,
+              let activePos = playback.activePosition,
+              activePos.chapterIndex == slice.chapterIndex,
+              activePos.paragraphIndex == slice.paragraphIndex else {
+            return false
+        }
+        guard let activeRange = playback.activeSentenceRange else {
+            return true
+        }
+        return activeRange.overlaps(slice.charRange)
     }
 
     private var tocList: some View {
@@ -717,10 +756,6 @@ private struct SliceRowView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 2)
                 .padding(.horizontal, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? theme.activeParagraphTint : Color.clear)
-                )
         }
         .buttonStyle(.plain)
     }
@@ -751,39 +786,34 @@ private struct SliceRowView: View {
     }
 }
 
-private struct EdgeTurnButton: View {
-    let direction: PageTurnDirection
-    let theme: ReaderThemeStyle
-    let action: () -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: direction == .backward ? "chevron.compact.left" : "chevron.compact.right")
-                .font(.system(size: 28, weight: .light))
-                .foregroundStyle(theme.secondaryInk.opacity(isHovered ? 0.95 : 0.35))
-                .frame(width: 40, height: 120)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .animation(.easeOut(duration: 0.15), value: isHovered)
-    }
-}
-
 private struct ReaderPlaybackBar: View {
     let bookID: UUID
     let fallbackPosition: ReadingPosition
     let activeModelName: String
+    let runtime: TTSRuntimeKind
     let bookProgress: Double
     let theme: ReaderThemeStyle
 
+    @Environment(ModelRegistryStore.self) private var models
     @Environment(PlaybackController.self) private var playback
 
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+    private var voiceOptions: [TTSVoiceOption] {
+        models.availableVoices(for: runtime)
+    }
+
+    private var selectedVoiceID: String? {
+        models.selectedVoiceID(for: runtime)
+    }
+
+    private var selectedVoiceLabel: String {
+        guard let id = selectedVoiceID,
+              let match = voiceOptions.first(where: { $0.id == id }) else {
+            return "Auto"
+        }
+        return match.name.split(separator: " ").first.map(String.init) ?? match.name
+    }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -795,7 +825,7 @@ private struct ReaderPlaybackBar: View {
                     .padding(.horizontal, 8)
             }
 
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(activeModelName)
                         .font(.caption.weight(.medium))
@@ -805,17 +835,9 @@ private struct ReaderPlaybackBar: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(theme.secondaryInk)
                 }
-                .frame(minWidth: 96, alignment: .leading)
+                .frame(minWidth: 88, alignment: .leading)
 
                 Spacer()
-
-                Button {
-                    Task { await playback.skipPreviousSentence() }
-                } label: {
-                    Image(systemName: "backward.fill")
-                        .foregroundStyle(theme.ink)
-                }
-                .disabled(playback.activeBookID != bookID || !playback.state.isActive)
 
                 Button {
                     Task { await playback.togglePlayPause(bookID: bookID, fallbackPosition: fallbackPosition) }
@@ -835,15 +857,42 @@ private struct ReaderPlaybackBar: View {
                 .tint(theme.accent)
                 .clipShape(Circle())
 
-                Button {
-                    Task { await playback.skipNextSentence() }
-                } label: {
-                    Image(systemName: "forward.fill")
-                        .foregroundStyle(theme.ink)
-                }
-                .disabled(playback.activeBookID != bookID || !playback.state.isActive)
-
                 Spacer()
+
+                Menu {
+                    Button {
+                        Task { await playback.selectVoice(nil) }
+                    } label: {
+                        HStack {
+                            Text("Auto (by language)")
+                            if selectedVoiceID == nil {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+
+                    if !voiceOptions.isEmpty {
+                        Divider()
+                        ForEach(voiceOptions) { option in
+                            Button {
+                                Task { await playback.selectVoice(option.id) }
+                            } label: {
+                                HStack {
+                                    Text(option.name)
+                                    if selectedVoiceID == option.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label(selectedVoiceLabel, systemImage: "waveform")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.ink)
+                        .lineLimit(1)
+                }
+                .menuStyle(.borderlessButton)
 
                 Menu {
                     ForEach(rates, id: \.self) { rate in
@@ -862,7 +911,7 @@ private struct ReaderPlaybackBar: View {
                     Text(formatRate(playback.playbackRate))
                         .font(.caption.monospacedDigit().weight(.medium))
                         .foregroundStyle(theme.ink)
-                        .frame(minWidth: 44)
+                        .frame(minWidth: 40)
                 }
                 .menuStyle(.borderlessButton)
             }
