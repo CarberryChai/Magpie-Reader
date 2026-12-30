@@ -54,7 +54,7 @@ public actor AVAudioEngineOutput: AudioOutput {
             try engine.start()
         }
         if !playerNode.isPlaying && !isPaused {
-            playerNode.play()
+            try playerNode.playAudio()
         }
 
         playbackGeneration += 1
@@ -89,7 +89,7 @@ public actor AVAudioEngineOutput: AudioOutput {
             try? engine.start()
         }
         if !playerNode.isPlaying {
-            playerNode.play()
+            try? playerNode.playAudio()
         }
     }
 
@@ -150,8 +150,8 @@ public actor AVAudioEngineOutput: AudioOutput {
             return
         }
 
-        engine.connect(playerNode, to: timePitch, format: format)
-        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        try engine.connectNode(playerNode, to: timePitch, format: format)
+        try engine.connectNode(timePitch, to: engine.mainMixerNode, format: format)
         engine.prepare()
         currentSampleRate = sampleRate
     }
