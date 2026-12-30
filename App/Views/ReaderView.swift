@@ -13,6 +13,7 @@ struct ReaderView: View {
     @State private var loadError: String?
     @State private var isTOCPresented = false
     @State private var didInitializePosition = false
+    @State private var didAutoSkipEmptyOpening = false
 
     private var book: BookRecord? {
         library.book(for: bookID)
@@ -87,36 +88,52 @@ struct ReaderView: View {
                 description: Text(loadError)
             )
         } else if let chapter {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(chapter.paragraphs) { paragraph in
-                            let isActive = playback.activeBookID == bookID
-                                && playback.activePosition?.chapterIndex == paragraph.chapterIndex
-                                && playback.activePosition?.paragraphIndex == paragraph.paragraphIndex
-                            ParagraphRowView(
-                                paragraph: paragraph,
-                                isActive: isActive,
-                                activeRange: isActive ? playback.activeSentenceRange : nil
-                            ) {
-                                handleParagraphTap(paragraph)
-                            }
-                            .id(paragraph.id)
+            if chapter.paragraphs.isEmpty {
+                ContentUnavailableView {
+                    Label("No Readable Text", systemImage: "doc.text")
+                } description: {
+                    Text("This page appears to contain only images or formatting.")
+                } actions: {
+                    if (book?.totalChapters ?? 0) > currentChapterIndex + 1 {
+                        Button("Next Chapter") {
+                            moveChapter(by: 1)
                         }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .frame(maxWidth: 720, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 20)
-                    .padding(.bottom, 120)
-                    .frame(maxWidth: .infinity)
                 }
-                .onChange(of: playback.activePosition) { _, newPos in
-                    guard playback.activeBookID == bookID,
-                          let newPos,
-                          newPos.chapterIndex == currentChapterIndex else { return }
-                    let targetID = "\(newPos.chapterIndex):\(newPos.paragraphIndex)"
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        proxy.scrollTo(targetID, anchor: .center)
+                .padding(.bottom, 88)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(chapter.paragraphs) { paragraph in
+                                let isActive = playback.activeBookID == bookID
+                                    && playback.activePosition?.chapterIndex == paragraph.chapterIndex
+                                    && playback.activePosition?.paragraphIndex == paragraph.paragraphIndex
+                                ParagraphRowView(
+                                    paragraph: paragraph,
+                                    isActive: isActive,
+                                    activeRange: isActive ? playback.activeSentenceRange : nil
+                                ) {
+                                    handleParagraphTap(paragraph)
+                                }
+                                .id(paragraph.id)
+                            }
+                        }
+                        .frame(maxWidth: 720, alignment: .leading)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 20)
+                        .padding(.bottom, 120)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .onChange(of: playback.activePosition) { _, newPos in
+                        guard playback.activeBookID == bookID,
+                              let newPos,
+                              newPos.chapterIndex == currentChapterIndex else { return }
+                        let targetID = "\(newPos.chapterIndex):\(newPos.paragraphIndex)"
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(targetID, anchor: .center)
+                        }
                     }
                 }
             }
@@ -156,7 +173,28 @@ struct ReaderView: View {
     private func loadCurrentChapter() async {
         loadError = nil
         do {
-            chapter = try await library.loadChapter(bookID: bookID, chapterIndex: currentChapterIndex)
+            let loaded = try await library.loadChapter(bookID: bookID, chapterIndex: currentChapterIndex)
+            if loaded.paragraphs.isEmpty,
+               !didAutoSkipEmptyOpening,
+               let book,
+               book.progress == 0,
+               currentChapterIndex + 1 < book.totalChapters {
+                didAutoSkipEmptyOpening = true
+                for nextIndex in (currentChapterIndex + 1)..<book.totalChapters {
+                    let candidate = try await library.loadChapter(bookID: bookID, chapterIndex: nextIndex)
+                    if !candidate.paragraphs.isEmpty {
+                        chapter = candidate
+                        currentChapterIndex = nextIndex
+                        library.updatePosition(
+                            ReadingPosition(chapterIndex: nextIndex, paragraphIndex: 0),
+                            for: bookID
+                        )
+                        return
+                    }
+                }
+            }
+            didAutoSkipEmptyOpening = true
+            chapter = loaded
         } catch {
             loadError = error.localizedDescription
         }

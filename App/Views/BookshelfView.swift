@@ -10,6 +10,7 @@ struct BookshelfView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(ModelRegistryStore.self) private var models
     @Environment(PlaybackController.self) private var playback
+    @Environment(\.colorScheme) private var colorScheme
 
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
@@ -19,6 +20,20 @@ struct BookshelfView: View {
     @State private var isSettingsSheetPresented = false
     @State private var importError: String?
     @State private var isDropTargeted = false
+    @State private var containerWidth: CGFloat = 680
+
+    private var columnCount: Int {
+        max(2, Int((containerWidth - 48) / 168))
+    }
+
+    private var shelfRows: [[BookRecord]] {
+        let books = library.books
+        guard !books.isEmpty else { return [] }
+        let step = columnCount
+        return stride(from: 0, to: books.count, by: step).map { start in
+            Array(books[start..<min(start + step, books.count)])
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -26,9 +41,10 @@ struct BookshelfView: View {
                 if library.books.isEmpty {
                     emptyState
                 } else {
-                    bookList
+                    bookshelfScroll
                 }
             }
+            .background(shelfBackdropColor)
             .navigationTitle("Bookshelf")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -100,6 +116,12 @@ struct BookshelfView: View {
         }
     }
 
+    private var shelfBackdropColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.10, green: 0.095, blue: 0.09)
+            : Color(red: 0.96, green: 0.945, blue: 0.92)
+    }
+
     private var emptyState: some View {
         ContentUnavailableView {
             Label("No Books Yet", systemImage: "books.vertical")
@@ -113,37 +135,35 @@ struct BookshelfView: View {
         }
     }
 
-    private var bookList: some View {
-        List {
-            ForEach(library.books) { book in
-                NavigationLink(value: book.id) {
-                    BookShelfRow(
-                        book: book,
-                        coverURL: library.coverURL(for: book),
-                        isCurrentlyPlaying: playback.activeBookID == book.id && playback.state == .playing
+    private var bookshelfScroll: some View {
+        ScrollView {
+            LazyVStack(spacing: 30) {
+                ForEach(shelfRows, id: \.first!.id) { row in
+                    BookshelfRowView(
+                        books: row,
+                        columnCount: columnCount,
+                        coverURLProvider: { library.coverURL(for: $0) },
+                        playingBookID: playback.state == .playing ? playback.activeBookID : nil,
+                        onReadAloud: { book in
+                            Task {
+                                await playback.play(bookID: book.id, from: book.position)
+                            }
+                        },
+                        onDelete: { deleteBook($0.id) }
                     )
                 }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    Button(role: .destructive) {
-                        deleteBook(book.id)
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                }
-                .contextMenu {
-                    Button(role: .destructive) {
-                        deleteBook(book.id)
-                    } label: {
-                        Label("Delete Book", systemImage: "trash")
-                    }
-                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
+            .padding(.bottom, 40)
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(newWidth - containerWidth) > 4 {
+                containerWidth = newWidth
             }
         }
-        #if os(macOS)
-        .listStyle(.inset(alternatesRowBackgrounds: false))
-        #else
-        .listStyle(.insetGrouped)
-        #endif
     }
 
     private func showSettings() {
@@ -207,54 +227,159 @@ struct BookshelfView: View {
     }
 }
 
-private struct BookShelfRow: View {
+private struct BookshelfRowView: View {
+    let books: [BookRecord]
+    let columnCount: Int
+    let coverURLProvider: (BookRecord) -> URL?
+    let playingBookID: UUID?
+    let onReadAloud: (BookRecord) -> Void
+    let onDelete: (BookRecord) -> Void
+
+    private var emptySlots: Int {
+        max(0, columnCount - books.count)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .bottom, spacing: 20) {
+                ForEach(books) { book in
+                    BookCardView(
+                        book: book,
+                        coverURL: coverURLProvider(book),
+                        isCurrentlyPlaying: playingBookID == book.id,
+                        onReadAloud: { onReadAloud(book) },
+                        onDelete: { onDelete(book) }
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+
+                ForEach(0..<emptySlots, id: \.self) { _ in
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: 1)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+            .zIndex(1)
+
+            ShelfPlankView()
+        }
+    }
+}
+
+private struct ShelfPlankView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let topHighlight = colorScheme == .dark
+            ? Color(red: 0.40, green: 0.31, blue: 0.23)
+            : Color(red: 0.85, green: 0.76, blue: 0.65)
+        let woodTop = colorScheme == .dark
+            ? Color(red: 0.29, green: 0.22, blue: 0.16)
+            : Color(red: 0.76, green: 0.65, blue: 0.52)
+        let woodBottom = colorScheme == .dark
+            ? Color(red: 0.19, green: 0.14, blue: 0.10)
+            : Color(red: 0.60, green: 0.49, blue: 0.37)
+
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(topHighlight)
+                .frame(height: 2)
+            LinearGradient(
+                colors: [woodTop, woodBottom],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 12)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.18), radius: 7, y: 5)
+    }
+}
+
+private struct BookCardView: View {
     let book: BookRecord
     let coverURL: URL?
     let isCurrentlyPlaying: Bool
+    let onReadAloud: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovered = false
 
     private var progressPercent: Int {
         Int((book.progress * 100).rounded())
     }
 
     var body: some View {
-        HStack(spacing: 14) {
-            CoverImageView(url: coverURL, title: book.title)
+        NavigationLink(value: book.id) {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .topTrailing) {
+                    CoverImageView(url: coverURL, title: book.title, author: book.author)
+                        .shadow(
+                            color: .black.opacity(isHovered ? 0.28 : 0.18),
+                            radius: isHovered ? 10 : 6,
+                            x: 0,
+                            y: isHovered ? 6 : 4
+                        )
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(book.title)
-                        .font(.headline)
-                        .lineLimit(2)
                     if isCurrentlyPlaying {
                         Image(systemName: "speaker.wave.2.fill")
-                            .font(.caption)
-                            .foregroundStyle(Color.accentColor)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(6)
+                            .background(Color.accentColor, in: Circle())
+                            .padding(6)
                     }
                 }
+                .offset(y: isHovered ? -4 : 0)
 
-                Text(book.author)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(book.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(height: 36, alignment: .topLeading)
 
-                Text("\(book.totalChapters) chapter\(book.totalChapters == 1 ? "" : "s")")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    Text(book.author)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        ProgressView(value: book.progress)
+                            .progressViewStyle(.linear)
+                        Text(book.progress > 0 ? "\(progressPercent)%" : "0%")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 28, alignment: .trailing)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: 168, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(.easeOut(duration: 0.16), value: isHovered)
+        .contextMenu {
+            Button {
+                onReadAloud()
+            } label: {
+                Label("Read Aloud", systemImage: "play.fill")
             }
 
-            Spacer(minLength: 12)
+            Divider()
 
-            VStack(alignment: .trailing, spacing: 6) {
-                Text(book.progress > 0 ? "\(progressPercent)%" : "Not started")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(book.progress > 0 ? Color.primary : Color.secondary)
-
-                ProgressView(value: book.progress)
-                    .progressViewStyle(.linear)
-                    .frame(width: 84)
+            Button(role: .destructive) {
+                onDelete()
+            } label: {
+                Label("Delete Book", systemImage: "trash")
             }
         }
-        .padding(.vertical, 6)
         .accessibilityElement(children: .combine)
     }
 }
