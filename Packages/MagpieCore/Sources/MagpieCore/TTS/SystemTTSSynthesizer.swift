@@ -35,11 +35,28 @@ public final class SystemTTSSynthesizer: TTSSynthesizer {
     }
 }
 
-/// Bridges AVSpeechSynthesizer's callback API to an AsyncThrowingStream.
-/// Invariant: `synthesizer` and `finished` are guarded by `lock` so cancel/callback never race.
+/// Bridges AVSpeechSynthesizer's callback + delegate APIs to an AsyncThrowingStream.
+/// Invariant: `synthesizer`, `delegateProxy`, and `finished` are guarded by `lock` so cancel and callbacks never race.
 private final class SpeechBufferSession: @unchecked Sendable {
+    private final class DelegateProxy: NSObject, AVSpeechSynthesizerDelegate {
+        private let onComplete: @Sendable () -> Void
+
+        init(onComplete: @escaping @Sendable () -> Void) {
+            self.onComplete = onComplete
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+            onComplete()
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+            onComplete()
+        }
+    }
+
     private let lock = NSLock()
     private var synthesizer: AVSpeechSynthesizer?
+    private var delegateProxy: DelegateProxy?
     private var finished = false
     private let continuation: AsyncThrowingStream<AudioChunk, Error>.Continuation
 
@@ -48,39 +65,53 @@ private final class SpeechBufferSession: @unchecked Sendable {
     }
 
     func start(text: String, voiceID: String?, language: String?) {
-        let utterance = AVSpeechUtterance(string: text)
-        if let voiceID, let voice = AVSpeechSynthesisVoice(identifier: voiceID) {
-            utterance.voice = voice
-        } else if let language, let voice = AVSpeechSynthesisVoice(language: language) {
-            utterance.voice = voice
-        } else {
-            utterance.voice = Self.detectVoice(for: text)
-        }
-
-        let synthesizer = AVSpeechSynthesizer()
-        lock.withLock {
-            self.synthesizer = synthesizer
-        }
-
-        synthesizer.write(utterance) { [weak self] buffer in
+        // Start on the main run loop so AVSpeechSynthesizerDelegate callbacks always fire reliably.
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let isFinished = self.lock.withLock { self.finished }
-            guard !isFinished else { return }
+            let alreadyFinished = self.lock.withLock { self.finished }
+            guard !alreadyFinished else { return }
 
-            guard let pcmBuffer = buffer as? AVAudioPCMBuffer else {
-                return
+            let utterance = AVSpeechUtterance(string: text)
+            if let voiceID, let voice = AVSpeechSynthesisVoice(identifier: voiceID) {
+                utterance.voice = voice
+            } else if let language, let voice = AVSpeechSynthesisVoice(language: language) {
+                utterance.voice = voice
+            } else {
+                utterance.voice = Self.detectVoice(for: text)
             }
 
-            if pcmBuffer.frameLength == 0 {
-                self.finish()
-                return
+            let synthesizer = AVSpeechSynthesizer()
+            let proxy = DelegateProxy { [weak self] in
+                self?.finish()
+            }
+            synthesizer.delegate = proxy
+
+            self.lock.withLock {
+                self.synthesizer = synthesizer
+                self.delegateProxy = proxy
             }
 
-            let samples = Self.extractMonoFloatSamples(from: pcmBuffer)
-            if !samples.isEmpty {
-                self.continuation.yield(
-                    AudioChunk(samples: samples, sampleRate: pcmBuffer.format.sampleRate)
-                )
+            synthesizer.write(utterance) { [weak self] buffer in
+                guard let self else { return }
+                let isFinished = self.lock.withLock { self.finished }
+                guard !isFinished else { return }
+
+                guard let pcmBuffer = buffer as? AVAudioPCMBuffer else {
+                    return
+                }
+
+                // Keep the zero-frame sentinel check as a safeguard for platforms that emit it.
+                if pcmBuffer.frameLength == 0 {
+                    self.finish()
+                    return
+                }
+
+                let samples = Self.extractMonoFloatSamples(from: pcmBuffer)
+                if !samples.isEmpty {
+                    self.continuation.yield(
+                        AudioChunk(samples: samples, sampleRate: pcmBuffer.format.sampleRate)
+                    )
+                }
             }
         }
     }
@@ -90,6 +121,7 @@ private final class SpeechBufferSession: @unchecked Sendable {
             self.finished = true
             let synth = self.synthesizer
             self.synthesizer = nil
+            self.delegateProxy = nil
             return synth
         }
         synthesizer?.stopSpeaking(at: .immediate)
@@ -100,6 +132,7 @@ private final class SpeechBufferSession: @unchecked Sendable {
             guard !self.finished else { return false }
             self.finished = true
             self.synthesizer = nil
+            self.delegateProxy = nil
             return true
         }
         if shouldFinish {
@@ -145,6 +178,23 @@ private final class SpeechBufferSession: @unchecked Sendable {
             let scale = 1.0 / (Float(channelCount) * divisor)
             for channel in 0..<channelCount {
                 let src = int16Data[channel]
+                for i in 0..<frameCount {
+                    mono[i] += Float(src[i]) * scale
+                }
+            }
+            return mono
+        }
+
+        if let int32Data = buffer.int32ChannelData {
+            let divisor = Float(Int32.max)
+            if channelCount == 1 {
+                let src = int32Data[0]
+                return (0..<frameCount).map { Float(src[$0]) / divisor }
+            }
+            var mono = [Float](repeating: 0, count: frameCount)
+            let scale = 1.0 / (Float(channelCount) * divisor)
+            for channel in 0..<channelCount {
+                let src = int32Data[channel]
                 for i in 0..<frameCount {
                     mono[i] += Float(src[i]) * scale
                 }

@@ -156,4 +156,66 @@ struct PlaybackControllerTests {
         await controller.stop()
         #expect(controller.state == .idle)
     }
+
+    @Test func avAudioEngineOutputHandlesControlsBeforeGraphPreparation() async {
+        let output = AVAudioEngineOutput()
+        await output.pause()
+        await output.resume()
+        await output.setRate(1.25)
+        await output.stop()
+    }
+
+    @Test func coalescesTinyChunksPerSentence() async throws {
+        final class MultiChunkSynthesizer: TTSSynthesizer {
+            let runtime: TTSRuntimeKind = .system
+            func load(modelDirectory: URL?) async throws {}
+            func unload() async {}
+            func synthesizeStream(text: String, voiceID: String?, language: String?) -> AsyncThrowingStream<AudioChunk, Error> {
+                AsyncThrowingStream { continuation in
+                    continuation.yield(AudioChunk(samples: [0.1, 0.2], sampleRate: 22_050))
+                    continuation.yield(AudioChunk(samples: [0.3, 0.4], sampleRate: 22_050))
+                    continuation.yield(AudioChunk(samples: [0.5], sampleRate: 22_050))
+                    continuation.finish()
+                }
+            }
+        }
+
+        let dir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-coalesce")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sourceEPUB = try TestEPUBFactory.makeSampleEPUB3(in: dir)
+        let library = LibraryStore(storageDirectory: dir.appendingPathComponent("Lib", isDirectory: true))
+        let book = try await library.importBook(from: sourceEPUB)
+        let models = ModelRegistryStore(
+            storageDirectory: dir.appendingPathComponent("ModelsRoot", isDirectory: true),
+            tokenStore: InMemoryTokenStore()
+        )
+        let mockAudio = MockAudioOutput()
+        let controller = PlaybackController(
+            library: library,
+            models: models,
+            audioOutput: mockAudio,
+            synthesizerFactory: { _ in MultiChunkSynthesizer() }
+        )
+
+        await controller.play(bookID: book.id, from: ReadingPosition(chapterIndex: 1, paragraphIndex: 1))
+        await Self.waitUntilIdle(controller)
+
+        // Paragraph "Dr. Smith checked the clock. It was 3.14 seconds past noon." has 2 sentences;
+        // 3 tiny chunks per sentence should coalesce into exactly 2 play calls (1 per sentence).
+        #expect(mockAudio.playedCount == 2)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func systemTTSSynthesizerProducesSamplesAndTerminates() async throws {
+        let synth = SystemTTSSynthesizer()
+        var totalSamples = 0
+        var lastRate: Double = 0
+        for try await chunk in synth.synthesizeStream(text: "Hello world.", voiceID: nil, language: "en-US") {
+            totalSamples += chunk.samples.count
+            lastRate = chunk.sampleRate
+        }
+        #expect(totalSamples > 0)
+        #expect(lastRate > 0)
+    }
 }

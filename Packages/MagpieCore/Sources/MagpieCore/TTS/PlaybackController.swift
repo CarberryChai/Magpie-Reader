@@ -340,10 +340,29 @@ public final class PlaybackController {
         language: String?
     ) async throws -> [AudioChunk] {
         var chunks: [AudioChunk] = []
+        var mergedSamples: [Float] = []
+        var mergedTimings: [WordTiming] = []
+        var mergedRate: Double?
+
+        func flushMerged() {
+            guard let rate = mergedRate, !mergedSamples.isEmpty else { return }
+            chunks.append(AudioChunk(samples: mergedSamples, sampleRate: rate, wordTimings: mergedTimings))
+            mergedSamples.removeAll(keepingCapacity: true)
+            mergedTimings.removeAll(keepingCapacity: true)
+            mergedRate = nil
+        }
+
         for try await chunk in synthesizer.synthesizeStream(text: text, voiceID: nil, language: language) {
             try Task.checkCancellation()
-            chunks.append(chunk)
+            guard !chunk.samples.isEmpty else { continue }
+            if let rate = mergedRate, rate != chunk.sampleRate {
+                flushMerged()
+            }
+            mergedRate = chunk.sampleRate
+            mergedSamples.append(contentsOf: chunk.samples)
+            mergedTimings.append(contentsOf: chunk.wordTimings)
         }
+        flushMerged()
         return chunks
     }
 

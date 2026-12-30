@@ -78,13 +78,19 @@ public actor AVAudioEngineOutput: AudioOutput {
         }
     }
 
+    private var isGraphPrepared: Bool {
+        currentSampleRate != nil && engine.attachedNodes.contains(playerNode)
+    }
+
     public func pause() async {
         isPaused = true
+        guard isGraphPrepared else { return }
         playerNode.pause()
     }
 
     public func resume() async {
         isPaused = false
+        guard isGraphPrepared else { return }
         if !engine.isRunning {
             try? engine.start()
         }
@@ -96,7 +102,9 @@ public actor AVAudioEngineOutput: AudioOutput {
     public func stop() async {
         isPaused = false
         playbackGeneration += 1
-        playerNode.stop()
+        if isGraphPrepared {
+            playerNode.stop()
+        }
         if let continuation = activeContinuation {
             activeContinuation = nil
             continuation.resume(throwing: CancellationError())
