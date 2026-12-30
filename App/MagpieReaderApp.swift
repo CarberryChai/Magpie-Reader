@@ -6,11 +6,13 @@ struct MagpieReaderApp: App {
     @State private var library: LibraryStore
     @State private var models: ModelRegistryStore
     @State private var playback: PlaybackController
+    @State private var appearance: ReaderAppearanceStore
 
     init() {
         let libraryStore = LibraryStore()
         let modelStore = ModelRegistryStore()
         let playbackController = PlaybackController(library: libraryStore, models: modelStore)
+        let appearanceStore = ReaderAppearanceStore()
         modelStore.onWillInvalidateActiveModel = { _ in
             await playbackController.unloadEngine()
         }
@@ -18,6 +20,7 @@ struct MagpieReaderApp: App {
         _library = State(initialValue: libraryStore)
         _models = State(initialValue: modelStore)
         _playback = State(initialValue: playbackController)
+        _appearance = State(initialValue: appearanceStore)
     }
 
     var body: some Scene {
@@ -26,6 +29,7 @@ struct MagpieReaderApp: App {
                 .environment(library)
                 .environment(models)
                 .environment(playback)
+                .environment(appearance)
         }
         #if os(macOS)
         Settings {

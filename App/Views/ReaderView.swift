@@ -1,36 +1,80 @@
 import MagpieCore
 import SwiftUI
 
+private enum PageTurnDirection {
+    case forward
+    case backward
+}
+
+private struct FlipTransitionState: Equatable {
+    let basePage: ReaderPage
+    let turningPage: ReaderPage
+    let direction: PageTurnDirection
+    let targetChapterIndex: Int
+    let targetPageIndex: Int
+}
+
 struct ReaderView: View {
     let bookID: UUID
 
     @Environment(LibraryStore.self) private var library
     @Environment(ModelRegistryStore.self) private var models
     @Environment(PlaybackController.self) private var playback
+    @Environment(ReaderAppearanceStore.self) private var appearanceStore
 
     @State private var currentChapterIndex = 0
     @State private var chapter: ChapterContent?
+    @State private var pages: [ReaderPage] = []
+    @State private var currentPageIndex = 0
+    @State private var textAreaSize: CGSize = CGSize(width: 560, height: 520)
+
+    @State private var flipState: FlipTransitionState?
+    @State private var flipProgress: Double = 0
+    @State private var isAnimatingFlip = false
+
     @State private var loadError: String?
     @State private var isTOCPresented = false
+    @State private var isAppearancePresented = false
     @State private var didInitializePosition = false
     @State private var didAutoSkipEmptyOpening = false
+
+    @FocusState private var isReaderFocused: Bool
 
     private var book: BookRecord? {
         library.book(for: bookID)
     }
 
+    private var appearance: ReaderAppearance {
+        appearanceStore.appearance
+    }
+
+    private var theme: ReaderThemeStyle {
+        ReaderThemeStyle.style(for: appearance.themeID)
+    }
+
+    private var currentPage: ReaderPage? {
+        guard !pages.isEmpty else { return nil }
+        return pages[min(max(currentPageIndex, 0), pages.count - 1)]
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
-            readerContent
+            PaperBackgroundView(theme: theme)
+                .ignoresSafeArea()
+
+            readerStage
+
             if let book {
                 ReaderPlaybackBar(
                     bookID: bookID,
-                    fallbackPosition: ReadingPosition(chapterIndex: currentChapterIndex, paragraphIndex: 0),
+                    fallbackPosition: currentReadingPosition,
                     activeModelName: models.activeModel.name,
-                    bookProgress: book.progress
+                    bookProgress: book.progress,
+                    theme: theme
                 )
             }
         }
+        .preferredColorScheme(theme.colorScheme)
         .navigationTitle(chapter?.title ?? book?.title ?? "Reader")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -38,7 +82,7 @@ struct ReaderView: View {
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 Button {
-                    moveChapter(by: -1)
+                    moveChapter(by: -1, startAtEnd: false)
                 } label: {
                     Label("Previous Chapter", systemImage: "chevron.left")
                 }
@@ -55,32 +99,103 @@ struct ReaderView: View {
                 }
 
                 Button {
-                    moveChapter(by: 1)
+                    isAppearancePresented.toggle()
+                } label: {
+                    Label("Appearance", systemImage: "textformat.size")
+                }
+                #if os(macOS)
+                .popover(isPresented: $isAppearancePresented, arrowEdge: .bottom) {
+                    ReaderAppearancePopover()
+                        .environment(appearanceStore)
+                }
+                #endif
+
+                Button {
+                    moveChapter(by: 1, startAtEnd: false)
                 } label: {
                     Label("Next Chapter", systemImage: "chevron.right")
                 }
                 .disabled((book?.totalChapters ?? 0) <= currentChapterIndex + 1)
             }
         }
+        #if os(iOS)
+        .sheet(isPresented: $isAppearancePresented) {
+            NavigationStack {
+                ScrollView {
+                    ReaderAppearancePopover()
+                        .environment(appearanceStore)
+                }
+                .navigationTitle("Reading Appearance")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            isAppearancePresented = false
+                        }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        }
+        #endif
+        #if os(macOS)
+        .focusable()
+        .focused($isReaderFocused)
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) {
+            turnPageBackward()
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            turnPageForward()
+            return .handled
+        }
+        .onChange(of: isAppearancePresented) { _, presented in
+            if !presented { isReaderFocused = true }
+        }
+        .onChange(of: isTOCPresented) { _, presented in
+            if !presented { isReaderFocused = true }
+        }
+        #endif
         .task(id: bookID) {
-            guard !didInitializePosition, let book else { return }
-            didInitializePosition = true
-            currentChapterIndex = min(max(book.position.chapterIndex, 0), max(book.totalChapters - 1, 0))
-            library.markOpened(bookID: bookID)
+            if !didInitializePosition, let book {
+                didInitializePosition = true
+                currentChapterIndex = min(max(book.position.chapterIndex, 0), max(book.totalChapters - 1, 0))
+                library.markOpened(bookID: bookID)
+            }
+            #if os(macOS)
+            isReaderFocused = true
+            #endif
+            await loadCurrentChapter(initialAnchor: book.map { PageAnchor(paragraphIndex: $0.position.paragraphIndex, charOffset: $0.position.charOffset) })
         }
-        .task(id: currentChapterIndex) {
-            await loadCurrentChapter()
+        .onChange(of: appearance) { _, _ in
+            repaginate(preserving: currentPage?.anchor)
         }
-        .onChange(of: playback.activePosition?.chapterIndex) { _, newChapter in
+        .onChange(of: playback.activePosition) { _, newPos in
+            guard playback.activeBookID == bookID, let newPos else { return }
+            followPlayback(to: newPos, sentenceRange: playback.activeSentenceRange)
+        }
+        .onChange(of: playback.activeSentenceRange) { _, newRange in
             guard playback.activeBookID == bookID,
-                  let newChapter,
-                  newChapter != currentChapterIndex else { return }
-            currentChapterIndex = newChapter
+                  let pos = playback.activePosition else { return }
+            followPlayback(to: pos, sentenceRange: newRange)
         }
     }
 
+    private var currentReadingPosition: ReadingPosition {
+        if let anchor = currentPage?.anchor {
+            return ReadingPosition(
+                chapterIndex: currentChapterIndex,
+                paragraphIndex: anchor.paragraphIndex,
+                charOffset: anchor.charOffset
+            )
+        }
+        return ReadingPosition(chapterIndex: currentChapterIndex, paragraphIndex: 0)
+    }
+
     @ViewBuilder
-    private var readerContent: some View {
+    private var readerStage: some View {
         if let loadError {
             ContentUnavailableView(
                 "Unable to Open Chapter",
@@ -96,50 +211,454 @@ struct ReaderView: View {
                 } actions: {
                     if (book?.totalChapters ?? 0) > currentChapterIndex + 1 {
                         Button("Next Chapter") {
-                            moveChapter(by: 1)
+                            moveChapter(by: 1, startAtEnd: false)
                         }
                         .buttonStyle(.borderedProminent)
                     }
                 }
+                .foregroundStyle(theme.ink, theme.secondaryInk)
                 .padding(.bottom, 88)
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(chapter.paragraphs) { paragraph in
-                                let isActive = playback.activeBookID == bookID
-                                    && playback.activePosition?.chapterIndex == paragraph.chapterIndex
-                                    && playback.activePosition?.paragraphIndex == paragraph.paragraphIndex
-                                ParagraphRowView(
-                                    paragraph: paragraph,
-                                    isActive: isActive,
-                                    activeRange: isActive ? playback.activeSentenceRange : nil
-                                ) {
-                                    handleParagraphTap(paragraph)
-                                }
-                                .id(paragraph.id)
-                            }
-                        }
-                        .frame(maxWidth: 720, alignment: .leading)
-                        .padding(.horizontal, 24)
-                        .padding(.top, 20)
-                        .padding(.bottom, 120)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .onChange(of: playback.activePosition) { _, newPos in
-                        guard playback.activeBookID == bookID,
-                              let newPos,
-                              newPos.chapterIndex == currentChapterIndex else { return }
-                        let targetID = "\(newPos.chapterIndex):\(newPos.paragraphIndex)"
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            proxy.scrollTo(targetID, anchor: .center)
-                        }
-                    }
+                ZStack {
+                    // Measure the exact inner reading area for CoreText pagination.
+                    pageContentContainer
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(horizontalSwipeGesture)
+
+                    // Left/right edge navigation zones.
+                    edgeNavigationOverlay
                 }
             }
         } else {
             ProgressView("Loading chapter…")
+                .tint(theme.accent)
+                .foregroundStyle(theme.secondaryInk)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var pageContentContainer: some View {
+        let horizontalPadding: CGFloat = 28
+        let topPadding: CGFloat = 18
+        let bottomPadding: CGFloat = 104
+
+        return VStack(spacing: 0) {
+            ZStack {
+                if let flip = flipState {
+                    // Stationary underlying destination/source page.
+                    renderPageSurface(flip.basePage)
+
+                    // Rotating book page anchored on the left spine edge.
+                    let angle: Double = flip.direction == .forward
+                        ? -90.0 * flipProgress
+                        : -90.0 * (1.0 - flipProgress)
+                    let foldOpacity: Double = flip.direction == .forward
+                        ? 0.24 * flipProgress
+                        : 0.24 * (1.0 - flipProgress)
+
+                    renderPageSurface(flip.turningPage)
+                        .overlay(
+                            LinearGradient(
+                                colors: [Color.clear, Color.black.opacity(foldOpacity)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .allowsHitTesting(false)
+                        )
+                        .shadow(
+                            color: theme.spineShadow.opacity(0.6 + 0.4 * (1.0 - abs(flipProgress - 0.5) * 2)),
+                            radius: 16,
+                            x: 10,
+                            y: 0
+                        )
+                        .rotation3DEffect(
+                            .degrees(angle),
+                            axis: (x: 0, y: 1, z: 0),
+                            anchor: .leading,
+                            perspective: 0.42
+                        )
+                        .opacity(flip.direction == .forward ? max(0, 1.0 - max(0, flipProgress - 0.85) * 6.5) : 1.0)
+                } else if let page = currentPage {
+                    renderPageSurface(page)
+                }
+            }
+            .frame(maxWidth: CGFloat(appearance.maxContentWidth), maxHeight: .infinity)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.top, topPadding)
+            .padding(.bottom, 8)
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                let inner = CGSize(
+                    width: max(120, newSize.width - horizontalPadding * 2),
+                    height: max(120, newSize.height - topPadding - 8)
+                )
+                if abs(inner.width - textAreaSize.width) > 4 || abs(inner.height - textAreaSize.height) > 4 {
+                    textAreaSize = inner
+                    repaginate(preserving: currentPage?.anchor)
+                }
+            }
+
+            // Minimal running footer with page count above floating playback bar.
+            HStack {
+                Text(chapter?.title ?? "")
+                    .lineLimit(1)
+                Spacer()
+                if !pages.isEmpty {
+                    Text("Page \(min(currentPageIndex + 1, pages.count)) of \(pages.count)")
+                        .monospacedDigit()
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(theme.secondaryInk)
+            .frame(maxWidth: CGFloat(appearance.maxContentWidth))
+            .padding(.horizontal, horizontalPadding)
+            .padding(.bottom, bottomPadding)
+        }
+    }
+
+    private func renderPageSurface(_ page: ReaderPage) -> some View {
+        ZStack(alignment: .leading) {
+            PaperBackgroundView(theme: theme)
+
+            // Subtle book spine edge shadow on the left margin.
+            LinearGradient(
+                colors: [theme.spineShadow, Color.clear],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 14)
+            .allowsHitTesting(false)
+
+            VStack(alignment: .leading, spacing: CGFloat(appearance.paragraphSpacing)) {
+                ForEach(page.slices) { slice in
+                    let isActive = playback.activeBookID == bookID
+                        && playback.activePosition?.chapterIndex == slice.chapterIndex
+                        && playback.activePosition?.paragraphIndex == slice.paragraphIndex
+                    SliceRowView(
+                        slice: slice,
+                        appearance: appearance,
+                        theme: theme,
+                        isActive: isActive,
+                        activeSentenceRange: isActive ? playback.activeSentenceRange : nil
+                    ) {
+                        handleSliceTap(slice)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .clipped()
+    }
+
+    @ViewBuilder
+    private var edgeNavigationOverlay: some View {
+        #if os(iOS)
+        GeometryReader { proxy in
+            let edgeWidth = max(56, proxy.size.width * 0.24)
+            HStack {
+                Color.clear
+                    .frame(width: edgeWidth)
+                    .contentShape(Rectangle())
+                    .onTapGesture { turnPageBackward() }
+
+                Spacer()
+
+                Color.clear
+                    .frame(width: edgeWidth)
+                    .contentShape(Rectangle())
+                    .onTapGesture { turnPageForward() }
+            }
+            .padding(.bottom, 108)
+        }
+        #else
+        HStack {
+            EdgeTurnButton(direction: .backward, theme: theme) {
+                turnPageBackward()
+            }
+            .disabled(!canTurnBackward)
+
+            Spacer()
+
+            EdgeTurnButton(direction: .forward, theme: theme) {
+                turnPageForward()
+            }
+            .disabled(!canTurnForward)
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 100)
+        #endif
+    }
+
+    private var horizontalSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 24, coordinateSpace: .local)
+            .onEnded { value in
+                let horizontal = value.translation.width
+                let vertical = abs(value.translation.height)
+                guard abs(horizontal) > max(42, vertical * 1.4) else { return }
+                if horizontal < 0 {
+                    turnPageForward()
+                } else {
+                    turnPageBackward()
+                }
+            }
+    }
+
+    private var canTurnBackward: Bool {
+        currentPageIndex > 0 || currentChapterIndex > 0
+    }
+
+    private var canTurnForward: Bool {
+        currentPageIndex + 1 < pages.count || currentChapterIndex + 1 < (book?.totalChapters ?? 0)
+    }
+
+    // MARK: - Page turning & animation
+
+    private func turnPageForward() {
+        guard !isAnimatingFlip, let fromPage = currentPage else { return }
+        if currentPageIndex + 1 < pages.count {
+            let nextIndex = currentPageIndex + 1
+            let toPage = pages[nextIndex]
+            animateFlip(
+                FlipTransitionState(
+                    basePage: toPage,
+                    turningPage: fromPage,
+                    direction: .forward,
+                    targetChapterIndex: currentChapterIndex,
+                    targetPageIndex: nextIndex
+                ),
+                targetChapter: chapter,
+                targetPages: pages
+            )
+        } else if let book, currentChapterIndex + 1 < book.totalChapters {
+            Task {
+                await turnAcrossChapter(to: currentChapterIndex + 1, direction: .forward, fromPage: fromPage)
+            }
+        }
+    }
+
+    private func turnPageBackward() {
+        guard !isAnimatingFlip, let fromPage = currentPage else { return }
+        if currentPageIndex > 0 {
+            let prevIndex = currentPageIndex - 1
+            let toPage = pages[prevIndex]
+            animateFlip(
+                FlipTransitionState(
+                    basePage: fromPage,
+                    turningPage: toPage,
+                    direction: .backward,
+                    targetChapterIndex: currentChapterIndex,
+                    targetPageIndex: prevIndex
+                ),
+                targetChapter: chapter,
+                targetPages: pages
+            )
+        } else if currentChapterIndex > 0 {
+            Task {
+                await turnAcrossChapter(to: currentChapterIndex - 1, direction: .backward, fromPage: fromPage)
+            }
+        }
+    }
+
+    private func turnAcrossChapter(
+        to targetChapterIndex: Int,
+        direction: PageTurnDirection,
+        fromPage: ReaderPage
+    ) async {
+        guard let nextChapter = try? await library.loadChapter(bookID: bookID, chapterIndex: targetChapterIndex) else {
+            return
+        }
+        let nextPages = ChapterPaginator.paginate(
+            chapter: nextChapter,
+            pageSize: textAreaSize,
+            appearance: appearance
+        )
+        guard !nextPages.isEmpty else {
+            chapter = nextChapter
+            pages = []
+            currentChapterIndex = targetChapterIndex
+            currentPageIndex = 0
+            return
+        }
+
+        let targetPageIndex = direction == .forward ? 0 : nextPages.count - 1
+        let toPage = nextPages[targetPageIndex]
+        let transition = direction == .forward
+            ? FlipTransitionState(
+                basePage: toPage,
+                turningPage: fromPage,
+                direction: .forward,
+                targetChapterIndex: targetChapterIndex,
+                targetPageIndex: targetPageIndex
+            )
+            : FlipTransitionState(
+                basePage: fromPage,
+                turningPage: toPage,
+                direction: .backward,
+                targetChapterIndex: targetChapterIndex,
+                targetPageIndex: targetPageIndex
+            )
+
+        animateFlip(transition, targetChapter: nextChapter, targetPages: nextPages)
+    }
+
+    private func animateFlip(
+        _ transition: FlipTransitionState,
+        targetChapter: ChapterContent?,
+        targetPages: [ReaderPage]
+    ) {
+        isAnimatingFlip = true
+        flipProgress = 0
+        flipState = transition
+
+        withAnimation(.easeInOut(duration: 0.34)) {
+            flipProgress = 1.0
+        } completion: {
+            if let targetChapter {
+                chapter = targetChapter
+            }
+            pages = targetPages
+            currentChapterIndex = transition.targetChapterIndex
+            currentPageIndex = transition.targetPageIndex
+            flipState = nil
+            flipProgress = 0
+            isAnimatingFlip = false
+
+            if let anchor = currentPage?.anchor {
+                library.updatePosition(
+                    ReadingPosition(
+                        chapterIndex: currentChapterIndex,
+                        paragraphIndex: anchor.paragraphIndex,
+                        charOffset: anchor.charOffset
+                    ),
+                    for: bookID
+                )
+            }
+        }
+    }
+
+    // MARK: - Loading & Reflow
+
+    private func loadCurrentChapter(initialAnchor: PageAnchor? = nil, startAtEnd: Bool = false) async {
+        loadError = nil
+        do {
+            let loaded = try await library.loadChapter(bookID: bookID, chapterIndex: currentChapterIndex)
+            if loaded.paragraphs.isEmpty,
+               !didAutoSkipEmptyOpening,
+               let book,
+               book.progress == 0,
+               currentChapterIndex + 1 < book.totalChapters {
+                didAutoSkipEmptyOpening = true
+                for nextIndex in (currentChapterIndex + 1)..<book.totalChapters {
+                    let candidate = try await library.loadChapter(bookID: bookID, chapterIndex: nextIndex)
+                    if !candidate.paragraphs.isEmpty {
+                        chapter = candidate
+                        currentChapterIndex = nextIndex
+                        pages = ChapterPaginator.paginate(
+                            chapter: candidate,
+                            pageSize: textAreaSize,
+                            appearance: appearance
+                        )
+                        currentPageIndex = 0
+                        library.updatePosition(
+                            ReadingPosition(chapterIndex: nextIndex, paragraphIndex: 0),
+                            for: bookID
+                        )
+                        return
+                    }
+                }
+            }
+            didAutoSkipEmptyOpening = true
+            chapter = loaded
+            let newPages = ChapterPaginator.paginate(
+                chapter: loaded,
+                pageSize: textAreaSize,
+                appearance: appearance
+            )
+            pages = newPages
+            if startAtEnd {
+                currentPageIndex = max(0, newPages.count - 1)
+            } else if let initialAnchor {
+                currentPageIndex = ChapterPaginator.pageIndex(in: newPages, containing: initialAnchor)
+            } else {
+                currentPageIndex = 0
+            }
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func repaginate(preserving anchor: PageAnchor?) {
+        guard let chapter, !chapter.paragraphs.isEmpty else {
+            pages = []
+            currentPageIndex = 0
+            return
+        }
+        let newPages = ChapterPaginator.paginate(
+            chapter: chapter,
+            pageSize: textAreaSize,
+            appearance: appearance
+        )
+        pages = newPages
+        if let anchor {
+            currentPageIndex = ChapterPaginator.pageIndex(in: newPages, containing: anchor)
+        } else {
+            currentPageIndex = min(currentPageIndex, max(0, newPages.count - 1))
+        }
+    }
+
+    private func followPlayback(to position: ReadingPosition, sentenceRange: Range<Int>?) {
+        let charOffset = sentenceRange?.lowerBound ?? position.charOffset
+        let anchor = PageAnchor(paragraphIndex: position.paragraphIndex, charOffset: charOffset)
+
+        if position.chapterIndex != currentChapterIndex {
+            currentChapterIndex = position.chapterIndex
+            Task {
+                await loadCurrentChapter(initialAnchor: anchor)
+            }
+            return
+        }
+
+        let targetPage = ChapterPaginator.pageIndex(in: pages, containing: anchor)
+        if targetPage != currentPageIndex && !isAnimatingFlip, let fromPage = currentPage {
+            let direction: PageTurnDirection = targetPage > currentPageIndex ? .forward : .backward
+            let toPage = pages[targetPage]
+            animateFlip(
+                FlipTransitionState(
+                    basePage: direction == .forward ? toPage : fromPage,
+                    turningPage: direction == .forward ? fromPage : toPage,
+                    direction: direction,
+                    targetChapterIndex: currentChapterIndex,
+                    targetPageIndex: targetPage
+                ),
+                targetChapter: chapter,
+                targetPages: pages
+            )
+        }
+    }
+
+    private func moveChapter(by delta: Int, startAtEnd: Bool) {
+        guard let book else { return }
+        let target = currentChapterIndex + delta
+        guard target >= 0 && target < book.totalChapters else { return }
+        currentChapterIndex = target
+        library.updatePosition(ReadingPosition(chapterIndex: target, paragraphIndex: 0), for: bookID)
+        Task {
+            await loadCurrentChapter(startAtEnd: startAtEnd)
+        }
+    }
+
+    private func handleSliceTap(_ slice: PageParagraphSlice) {
+        let position = ReadingPosition(
+            chapterIndex: slice.chapterIndex,
+            paragraphIndex: slice.paragraphIndex,
+            charOffset: slice.charRange.lowerBound
+        )
+        library.updatePosition(position, for: bookID)
+        Task {
+            await playback.play(bookID: bookID, from: position, sentenceIndex: 0)
         }
     }
 
@@ -153,6 +672,9 @@ struct ReaderView: View {
                         for: bookID
                     )
                     isTOCPresented = false
+                    Task {
+                        await loadCurrentChapter()
+                    }
                 } label: {
                     HStack {
                         Text(entry.title)
@@ -169,98 +691,86 @@ struct ReaderView: View {
             .navigationTitle("Contents")
         }
     }
-
-    private func loadCurrentChapter() async {
-        loadError = nil
-        do {
-            let loaded = try await library.loadChapter(bookID: bookID, chapterIndex: currentChapterIndex)
-            if loaded.paragraphs.isEmpty,
-               !didAutoSkipEmptyOpening,
-               let book,
-               book.progress == 0,
-               currentChapterIndex + 1 < book.totalChapters {
-                didAutoSkipEmptyOpening = true
-                for nextIndex in (currentChapterIndex + 1)..<book.totalChapters {
-                    let candidate = try await library.loadChapter(bookID: bookID, chapterIndex: nextIndex)
-                    if !candidate.paragraphs.isEmpty {
-                        chapter = candidate
-                        currentChapterIndex = nextIndex
-                        library.updatePosition(
-                            ReadingPosition(chapterIndex: nextIndex, paragraphIndex: 0),
-                            for: bookID
-                        )
-                        return
-                    }
-                }
-            }
-            didAutoSkipEmptyOpening = true
-            chapter = loaded
-        } catch {
-            loadError = error.localizedDescription
-        }
-    }
-
-    private func moveChapter(by delta: Int) {
-        guard let book else { return }
-        let target = currentChapterIndex + delta
-        guard target >= 0 && target < book.totalChapters else { return }
-        currentChapterIndex = target
-        library.updatePosition(ReadingPosition(chapterIndex: target, paragraphIndex: 0), for: bookID)
-    }
-
-    private func handleParagraphTap(_ paragraph: Paragraph) {
-        let position = ReadingPosition(
-            chapterIndex: paragraph.chapterIndex,
-            paragraphIndex: paragraph.paragraphIndex
-        )
-        library.updatePosition(position, for: bookID)
-        Task {
-            await playback.play(bookID: bookID, from: position, sentenceIndex: 0)
-        }
-    }
 }
 
-private struct ParagraphRowView: View {
-    let paragraph: Paragraph
+private struct SliceRowView: View {
+    let slice: PageParagraphSlice
+    let appearance: ReaderAppearance
+    let theme: ReaderThemeStyle
     let isActive: Bool
-    let activeRange: Range<Int>?
+    let activeSentenceRange: Range<Int>?
     let onTap: () -> Void
 
     var body: some View {
         Button(action: onTap) {
             Text(attributedText)
-                .font(paragraph.isHeading ? .title2.weight(.semibold) : .body)
-                .lineSpacing(paragraph.isHeading ? 4 : 6)
+                .font(
+                    .system(
+                        size: CGFloat(slice.isHeading ? appearance.headingFontSize : appearance.fontSize),
+                        weight: slice.isHeading ? .semibold : .regular,
+                        design: appearance.fontDesign.swiftUIDesign
+                    )
+                )
+                .foregroundStyle(theme.ink)
+                .lineSpacing(CGFloat(slice.isHeading ? max(4, appearance.lineSpacing * 0.8) : appearance.lineSpacing))
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 3)
-                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .padding(.horizontal, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? Color.accentColor.opacity(0.08) : Color.clear)
+                        .fill(isActive ? theme.activeParagraphTint : Color.clear)
                 )
         }
         .buttonStyle(.plain)
     }
 
     private var attributedText: AttributedString {
-        var result = AttributedString(paragraph.text)
-        guard isActive, let range = activeRange else { return result }
+        var result = AttributedString(slice.text)
+        guard isActive, let activeSentenceRange else { return result }
 
-        let text = paragraph.text
-        guard range.lowerBound >= 0,
-              range.upperBound <= text.count,
-              range.lowerBound < range.upperBound else {
+        // Intersect paragraph sentence range with this slice's character range.
+        let overlapStart = max(activeSentenceRange.lowerBound, slice.charRange.lowerBound)
+        let overlapEnd = min(activeSentenceRange.upperBound, slice.charRange.upperBound)
+        guard overlapStart < overlapEnd else { return result }
+
+        let localStart = overlapStart - slice.charRange.lowerBound
+        let localEnd = overlapEnd - slice.charRange.lowerBound
+        let text = slice.text
+        guard localStart >= 0, localEnd <= text.count, localStart < localEnd else {
             return result
         }
 
-        let start = text.index(text.startIndex, offsetBy: range.lowerBound)
-        let end = text.index(text.startIndex, offsetBy: range.upperBound)
+        let start = text.index(text.startIndex, offsetBy: localStart)
+        let end = text.index(text.startIndex, offsetBy: localEnd)
         if let attrStart = AttributedString.Index(start, within: result),
            let attrEnd = AttributedString.Index(end, within: result) {
-            result[attrStart..<attrEnd].backgroundColor = Color.accentColor.opacity(0.22)
+            result[attrStart..<attrEnd].backgroundColor = theme.activeSentenceHighlight
         }
         return result
+    }
+}
+
+private struct EdgeTurnButton: View {
+    let direction: PageTurnDirection
+    let theme: ReaderThemeStyle
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: direction == .backward ? "chevron.compact.left" : "chevron.compact.right")
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(theme.secondaryInk.opacity(isHovered ? 0.95 : 0.35))
+                .frame(width: 40, height: 120)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .animation(.easeOut(duration: 0.15), value: isHovered)
     }
 }
 
@@ -269,6 +779,7 @@ private struct ReaderPlaybackBar: View {
     let fallbackPosition: ReadingPosition
     let activeModelName: String
     let bookProgress: Double
+    let theme: ReaderThemeStyle
 
     @Environment(PlaybackController.self) private var playback
 
@@ -288,10 +799,11 @@ private struct ReaderPlaybackBar: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(activeModelName)
                         .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.ink)
                         .lineLimit(1)
                     Text("\(Int((bookProgress * 100).rounded()))% read")
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryInk)
                 }
                 .frame(minWidth: 96, alignment: .leading)
 
@@ -301,6 +813,7 @@ private struct ReaderPlaybackBar: View {
                     Task { await playback.skipPreviousSentence() }
                 } label: {
                     Image(systemName: "backward.fill")
+                        .foregroundStyle(theme.ink)
                 }
                 .disabled(playback.activeBookID != bookID || !playback.state.isActive)
 
@@ -310,6 +823,7 @@ private struct ReaderPlaybackBar: View {
                     if playback.state == .loadingModel {
                         ProgressView()
                             .controlSize(.small)
+                            .tint(.white)
                             .frame(width: 24, height: 24)
                     } else {
                         Image(systemName: isPlayingHere ? "pause.fill" : "play.fill")
@@ -318,12 +832,14 @@ private struct ReaderPlaybackBar: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(theme.accent)
                 .clipShape(Circle())
 
                 Button {
                     Task { await playback.skipNextSentence() }
                 } label: {
                     Image(systemName: "forward.fill")
+                        .foregroundStyle(theme.ink)
                 }
                 .disabled(playback.activeBookID != bookID || !playback.state.isActive)
 
@@ -345,6 +861,7 @@ private struct ReaderPlaybackBar: View {
                 } label: {
                     Text(formatRate(playback.playbackRate))
                         .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(theme.ink)
                         .frame(minWidth: 44)
                 }
                 .menuStyle(.borderlessButton)
@@ -352,12 +869,12 @@ private struct ReaderPlaybackBar: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(theme.chromeSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.quaternary, lineWidth: 0.5)
+                .strokeBorder(theme.chromeBorder, lineWidth: 0.75)
         )
-        .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+        .shadow(color: .black.opacity(theme.isDark ? 0.35 : 0.10), radius: 12, y: 4)
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
         .frame(maxWidth: 640)
