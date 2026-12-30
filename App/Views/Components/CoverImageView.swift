@@ -1,16 +1,12 @@
+import ImageIO
 import SwiftUI
-#if canImport(AppKit)
-import AppKit
-#elseif canImport(UIKit)
-import UIKit
-#endif
 
 struct CoverImageView: View {
     let url: URL?
     let title: String
     var author: String = ""
 
-    @State private var loadedImage: PlatformImage?
+    @State private var loadedImage: CGImage?
 
     private static let coverPalettes: [(Color, Color)] = [
         (Color(red: 0.24, green: 0.34, blue: 0.45), Color(red: 0.16, green: 0.23, blue: 0.32)),
@@ -30,50 +26,59 @@ struct CoverImageView: View {
     )
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            Group {
+        Color.clear
+            .aspectRatio(2 / 3, contentMode: .fit)
+            .overlay {
                 if let image = loadedImage {
-                    imageView(for: image)
+                    Image(decorative: image, scale: 1.0)
                         .resizable()
                         .scaledToFill()
                 } else {
                     placeholderCover
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-
-            // Subtle left-edge spine crease for physical book depth.
-            LinearGradient(
-                colors: [
-                    Color.black.opacity(0.28),
-                    Color.white.opacity(0.18),
-                    Color.black.opacity(0.08),
-                    Color.clear,
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: 8)
-            .allowsHitTesting(false)
-        }
-        .aspectRatio(2 / 3, contentMode: .fit)
-        .clipShape(bookShape)
-        .overlay(
-            bookShape
-                .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.5)
-        )
-        .task(id: url) {
-            guard let url else {
-                loadedImage = nil
-                return
+            .overlay(alignment: .leading) {
+                // Subtle left-edge spine crease for physical book depth.
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.28),
+                        Color.white.opacity(0.18),
+                        Color.black.opacity(0.08),
+                        Color.clear,
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 8)
+                .allowsHitTesting(false)
             }
-            let image = await Task.detached(priority: .utility) { () -> PlatformImage? in
-                guard let data = try? Data(contentsOf: url) else { return nil }
-                return PlatformImage(data: data)
-            }.value
-            loadedImage = image
+            .clipped()
+            .clipShape(bookShape)
+            .overlay(
+                bookShape
+                    .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.5)
+            )
+            .task(id: url) {
+                guard let url else {
+                    loadedImage = nil
+                    return
+                }
+                let image = await Task.detached(priority: .utility) { () -> CGImage? in
+                    Self.decodeCoverImage(at: url)
+                }.value
+                loadedImage = image
+            }
+    }
+
+    private nonisolated static func decodeCoverImage(at url: URL) -> CGImage? {
+        guard let data = try? Data(contentsOf: url),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.width > 0,
+              image.height > 0 else {
+            return nil
         }
+        return image
     }
 
     private var palette: (Color, Color) {
@@ -116,18 +121,4 @@ struct CoverImageView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
-
-    #if canImport(AppKit)
-    private typealias PlatformImage = NSImage
-
-    private func imageView(for image: NSImage) -> Image {
-        Image(nsImage: image)
-    }
-    #else
-    private typealias PlatformImage = UIImage
-
-    private func imageView(for image: UIImage) -> Image {
-        Image(uiImage: image)
-    }
-    #endif
 }
