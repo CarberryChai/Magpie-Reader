@@ -3,10 +3,37 @@ import SwiftUI
 
 @main
 struct MagpieReaderApp: App {
+    @State private var library: LibraryStore
+    @State private var models: ModelRegistryStore
+    @State private var playback: PlaybackController
+
+    init() {
+        let libraryStore = LibraryStore()
+        let modelStore = ModelRegistryStore()
+        let playbackController = PlaybackController(library: libraryStore, models: modelStore)
+        modelStore.onWillInvalidateActiveModel = { _ in
+            await playbackController.unloadEngine()
+        }
+
+        _library = State(initialValue: libraryStore)
+        _models = State(initialValue: modelStore)
+        _playback = State(initialValue: playbackController)
+    }
+
     var body: some Scene {
         WindowGroup {
-            Text("Magpie Reader \(MagpieCore.version)")
-                .padding()
+            BookshelfView()
+                .environment(library)
+                .environment(models)
+                .environment(playback)
         }
+        #if os(macOS)
+        Settings {
+            SettingsView()
+                .environment(models)
+                .environment(playback)
+                .frame(minWidth: 520, minHeight: 460)
+        }
+        #endif
     }
 }
