@@ -125,6 +125,6 @@ public struct BookRecord: Identifiable, Codable, Equatable, Sendable {
         if let entry = toc.first(where: { $0.chapterIndex == chapterIndex }) {
             return entry.title
         }
-        return "Chapter \(chapterIndex + 1)"
+        return String(localized: "Chapter \(chapterIndex + 1)", bundle: .main)
     }
 }

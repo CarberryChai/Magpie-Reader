@@ -18,6 +18,7 @@ targets:
       - iOS
       - macOS
     sources:
+      - path: Localizable.xcstrings
       - path: App
         excludes:
           - MagpieReader.entitlements

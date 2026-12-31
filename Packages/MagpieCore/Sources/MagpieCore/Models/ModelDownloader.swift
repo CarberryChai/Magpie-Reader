@@ -13,20 +13,20 @@ public enum ModelDownloadError: Error, LocalizedError, Equatable, Sendable {
         switch self {
         case .authenticationRequired(let repoURL):
             if let repoURL {
-                "Access denied (401/403). Accept the model terms at \(repoURL.absoluteString) and configure a Hugging Face Read token in Settings."
+                String(localized: "Access denied (401/403). Accept the model terms at \(repoURL.absoluteString) and configure a Hugging Face Read token in Settings.", bundle: .main)
             } else {
-                "Access denied (401/403). Configure a valid Hugging Face Read token in Settings."
+                String(localized: "Access denied (401/403). Configure a valid Hugging Face Read token in Settings.", bundle: .main)
             }
         case .httpError(let statusCode, let url):
-            "Download failed with HTTP \(statusCode) for \(url.lastPathComponent)."
+            String(localized: "Download failed with HTTP \(statusCode) for \(url.lastPathComponent).", bundle: .main)
         case .checksumMismatch(let file, let expected, let actual):
-            "SHA256 mismatch for \(file). Expected \(expected.prefix(12))..., got \(actual.prefix(12))..."
+            String(localized: "SHA256 mismatch for \(file). Expected \(String(expected.prefix(12)))..., got \(String(actual.prefix(12)))...", bundle: .main)
         case .invalidRepositoryID(let repoID):
-            "Invalid Hugging Face repository ID '\(repoID)'. Use the format owner/repo."
+            String(localized: "Invalid Hugging Face repository ID '\(repoID)'. Use the format owner/repo.", bundle: .main)
         case .noModelFilesFound(let repoID):
-            "No .gguf model files were found in \(repoID)."
+            String(localized: "No .gguf model files were found in \(repoID).", bundle: .main)
         case .invalidMirrorURL(let raw):
-            "Invalid mirror base URL '\(raw)'."
+            String(localized: "Invalid mirror base URL '\(raw)'.", bundle: .main)
         }
     }
 }

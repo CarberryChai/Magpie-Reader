@@ -26,7 +26,7 @@ struct ReaderAppearancePopover: View {
                     Button {
                         store.decreaseFontSize()
                     } label: {
-                        Text("A-")
+                        Text(verbatim: "A-")
                             .font(.subheadline.weight(.medium))
                             .frame(minWidth: 36)
                     }
@@ -42,7 +42,7 @@ struct ReaderAppearancePopover: View {
                     Button {
                         store.increaseFontSize()
                     } label: {
-                        Text("A+")
+                        Text(verbatim: "A+")
                             .font(.subheadline.weight(.semibold))
                             .frame(minWidth: 36)
                     }
@@ -91,7 +91,7 @@ struct ReaderAppearancePopover: View {
                         .font(.subheadline.weight(.medium))
                     Picker("Font", selection: $store.appearance.fontDesign) {
                         ForEach(ReaderFontDesign.allCases) { design in
-                            Text(design.displayName).tag(design)
+                            Text(design.localizedName).tag(design)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -103,7 +103,7 @@ struct ReaderAppearancePopover: View {
                         .font(.subheadline.weight(.medium))
                     Picker("Line Width", selection: $store.appearance.measure) {
                         ForEach(ReaderMeasure.allCases) { measure in
-                            Text(measure.displayName).tag(measure)
+                            Text(measure.localizedName).tag(measure)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -128,7 +128,7 @@ struct ReaderAppearancePopover: View {
                                     PaperBackgroundView(theme: style)
                                         .frame(height: 44)
                                         .overlay {
-                                            Text("Aa")
+                                            Text(verbatim: "Aa")
                                                 .font(.system(size: 16, weight: .medium, design: appearance.fontDesign.swiftUIDesign))
                                                 .foregroundStyle(style.ink)
                                         }
@@ -150,7 +150,7 @@ struct ReaderAppearancePopover: View {
                                     }
                                 }
 
-                                Text(themeID.displayName)
+                                Text(themeID.localizedName)
                                     .font(.caption2)
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)

@@ -10,11 +10,11 @@ public enum LibraryError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .bookNotFound:
-            "The selected book could not be found in the library."
+            String(localized: "The selected book could not be found in the library.", bundle: .main)
         case .chapterOutOfRange(let index):
-            "Chapter \(index + 1) does not exist in this book."
+            String(localized: "Chapter \(index + 1) does not exist in this book.", bundle: .main)
         case .persistenceFailed(let reason):
-            "Failed to save library data: \(reason)"
+            String(localized: "Failed to save library data: \(reason)", bundle: .main)
         }
     }
 }

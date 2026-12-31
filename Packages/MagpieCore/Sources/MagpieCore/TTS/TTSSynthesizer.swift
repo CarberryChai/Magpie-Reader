@@ -84,15 +84,15 @@ public enum TTSSynthesizerError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .missingModelDirectory:
-            "No local model directory is installed for the selected TTS model."
+            String(localized: "No local model directory is installed for the selected TTS model.", bundle: .main)
         case .missingWeightFiles(let files):
-            "Missing required model files: \(files.joined(separator: ", "))."
+            String(localized: "Missing required model files: \(files.joined(separator: ", ")).", bundle: .main)
         case .runtimeNotLinked(let message):
             message
         case .modelLoadFailed(let reason):
-            "Failed to load TTS model: \(reason)"
+            String(localized: "Failed to load TTS model: \(reason)", bundle: .main)
         case .synthesisFailed(let reason):
-            "Speech synthesis failed: \(reason)"
+            String(localized: "Speech synthesis failed: \(reason)", bundle: .main)
         }
     }
 }

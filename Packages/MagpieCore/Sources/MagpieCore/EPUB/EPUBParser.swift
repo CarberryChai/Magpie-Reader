@@ -20,7 +20,7 @@ public struct EPUBParser: Sendable {
 
         let fallbackTitle = epubURL.deletingPathExtension().lastPathComponent
         let title = opf.title.nonEmptyTrimmed ?? fallbackTitle
-        let author = opf.author.nonEmptyTrimmed ?? "Unknown Author"
+        let author = opf.author.nonEmptyTrimmed ?? String(localized: "Unknown Author", bundle: .main)
         let metadata = EPUBMetadata(
             title: title,
             author: author,

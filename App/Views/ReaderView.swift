@@ -79,7 +79,7 @@ struct ReaderView: View {
                 ReaderPlaybackBar(
                     bookID: bookID,
                     fallbackPosition: currentReadingPosition,
-                    activeModelName: models.resolvedActiveModel().0.name,
+                    activeModelName: models.resolvedActiveModel().0.localizedName,
                     runtime: models.resolvedActiveModel().0.runtime,
                     bookLanguage: detectedBookLanguage,
                     bookProgress: book.progress,
@@ -90,7 +90,7 @@ struct ReaderView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: isChromeVisible)
         .preferredColorScheme(theme.colorScheme)
-        .navigationTitle(isChromeVisible ? (chapter?.title ?? book?.title ?? "Reader") : "")
+        .navigationTitle(isChromeVisible ? (chapter?.title ?? book?.title ?? String(localized: "Reader")) : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(isChromeVisible ? .visible : .hidden, for: .navigationBar)
@@ -841,7 +841,7 @@ private struct ChapterImageSliceView: View {
         }
         .frame(width: slice.displayWidth, height: slice.displayHeight)
         .frame(maxWidth: .infinity, alignment: .center)
-        .accessibilityLabel(slice.altText ?? "Illustration")
+        .accessibilityLabel(slice.altText ?? String(localized: "Illustration"))
         .task(id: "\(bookID.uuidString):\(slice.archivePath)") {
             guard loadedImage == nil else { return }
             if let cached = library.cachedChapterImage(bookID: bookID, archivePath: slice.archivePath) {
@@ -932,7 +932,7 @@ private struct ReaderPlaybackBar: View {
     private var selectedVoiceLabel: String {
         guard let id = selectedVoiceID,
               let match = voiceOptions.first(where: { $0.id == id }) else {
-            return "Auto"
+            return String(localized: "Auto")
         }
         return match.name
     }
@@ -949,7 +949,7 @@ private struct ReaderPlaybackBar: View {
 
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(playback.activeComputeBackend.map { "\(activeModelName) · \($0.shortLabel)" } ?? activeModelName)
+                    Text(playback.activeComputeBackend.map { "\(activeModelName) · \($0.localizedShortLabel)" } ?? activeModelName)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(theme.ink)
                         .lineLimit(1)

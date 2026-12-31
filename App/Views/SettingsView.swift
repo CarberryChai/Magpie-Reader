@@ -131,7 +131,7 @@ struct SettingsView: View {
         do {
             try models.saveHuggingFaceToken(tokenDraft)
             tokenDraft = ""
-            tokenFeedback = "Token saved to Keychain."
+            tokenFeedback = String(localized: "Token saved to Keychain.")
         } catch {
             tokenFeedback = error.localizedDescription
         }
@@ -140,7 +140,7 @@ struct SettingsView: View {
     private func clearToken() {
         do {
             try models.saveHuggingFaceToken(nil)
-            tokenFeedback = "Token removed."
+            tokenFeedback = String(localized: "Token removed.")
         } catch {
             tokenFeedback = error.localizedDescription
         }
@@ -162,7 +162,7 @@ private struct ModelRowView: View {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(descriptor.name)
+                        Text(descriptor.localizedName)
                             .font(.headline)
                         if isActive {
                             Text("Active")
@@ -182,16 +182,16 @@ private struct ModelRowView: View {
                         }
                     }
 
-                    Text(descriptor.summary)
+                    Text(descriptor.localizedSummary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     HStack(spacing: 10) {
-                        Text(descriptor.runtime.displayName)
+                        Text(descriptor.runtime.localizedDisplayName)
                         if descriptor.estimatedSizeMB > 0 {
                             Text("~\(descriptor.estimatedSizeMB) MB")
                         }
-                        Text(descriptor.licenseSummary)
+                        Text(descriptor.localizedLicenseSummary)
                         if let homepageURL = descriptor.homepageURL {
                             Link("Model Page", destination: homepageURL)
                         }
@@ -286,9 +286,18 @@ private struct AddCustomModelSheet: View {
     @Environment(ModelRegistryStore.self) private var models
     @Environment(\.dismiss) private var dismiss
 
-    enum SourceKind: String, CaseIterable {
-        case huggingFace = "Hugging Face Repo"
-        case mirror = "Mirror URL"
+    enum SourceKind: CaseIterable, Identifiable {
+        case huggingFace
+        case mirror
+
+        var id: Self { self }
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .huggingFace: "Hugging Face Repo"
+            case .mirror: "Mirror URL"
+            }
+        }
     }
 
     @State private var sourceKind: SourceKind = .huggingFace
@@ -301,8 +310,8 @@ private struct AddCustomModelSheet: View {
         NavigationStack {
             Form {
                 Picker("Source", selection: $sourceKind) {
-                    ForEach(SourceKind.allCases, id: \.self) { kind in
-                        Text(kind.rawValue).tag(kind)
+                    ForEach(SourceKind.allCases) { kind in
+                        Text(kind.title).tag(kind)
                     }
                 }
                 .pickerStyle(.segmented)

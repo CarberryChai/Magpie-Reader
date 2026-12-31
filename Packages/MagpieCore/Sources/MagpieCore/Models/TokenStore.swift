@@ -13,7 +13,7 @@ public enum TokenStoreError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .keychainStatus(let status):
-            "Keychain operation failed with status \(status)."
+            String(localized: "Keychain operation failed with status \(Int(status)).", bundle: .main)
         }
     }
 }

@@ -141,17 +141,17 @@ public enum EPUBError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unreadableArchive(let path):
-            "Cannot open EPUB archive at \(path)."
+            String(localized: "Cannot open EPUB archive at \(path).", bundle: .main)
         case .missingContainer:
-            "Missing META-INF/container.xml in EPUB."
+            String(localized: "Missing META-INF/container.xml in EPUB.", bundle: .main)
         case .missingPackageDocument(let path):
-            "Missing package document at \(path)."
+            String(localized: "Missing package document at \(path).", bundle: .main)
         case .invalidPackageDocument:
-            "Cannot parse EPUB package document."
+            String(localized: "Cannot parse EPUB package document.", bundle: .main)
         case .emptySpine:
-            "EPUB contains no readable chapters."
+            String(localized: "EPUB contains no readable chapters.", bundle: .main)
         case .missingChapter(let path):
-            "Missing chapter entry at \(path)."
+            String(localized: "Missing chapter entry at \(path).", bundle: .main)
         }
     }
 }
