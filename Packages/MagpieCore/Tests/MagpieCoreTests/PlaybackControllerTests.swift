@@ -165,6 +165,33 @@ struct PlaybackControllerTests {
         await output.stop()
     }
 
+    @Test func avAudioEngineOutputRunsAudioWorkAtDefaultQoSFromUserInitiatedCaller() async {
+        let output = AVAudioEngineOutput()
+        let queueQoS = await Task(priority: .userInitiated) {
+            let qos = await output.runOnAudioQueue { qos_class_self() }
+            await output.pause()
+            await output.resume()
+            await output.setRate(1.2)
+            await output.stop()
+            return qos
+        }.value
+        #expect(queueQoS == QOS_CLASS_DEFAULT)
+    }
+
+    @Test func avAudioEngineOutputRespectsCancelledTask() async {
+        let output = AVAudioEngineOutput()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await output.play(
+                chunk: AudioChunk(samples: [0.0, 0.0], sampleRate: 24_000),
+                rate: 1.0
+            )
+        }
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+    }
+
     @Test func coalescesTinyChunksPerSentence() async throws {
         final class MultiChunkSynthesizer: TTSSynthesizer {
             let runtime: TTSRuntimeKind = .system
