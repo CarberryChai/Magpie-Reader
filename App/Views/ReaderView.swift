@@ -1,9 +1,20 @@
 import MagpieCore
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 private enum PageTurnDirection {
     case forward
     case backward
+}
+
+private struct ActivePageSelection: Equatable {
+    let sliceID: String
+    let context: TextSelectionContext
+    let anchorRect: CGRect
 }
 
 private struct FlipTransitionState: Equatable {
@@ -38,6 +49,16 @@ struct ReaderView: View {
     @State private var isChromeVisible = true
     @State private var viewportHeight: CGFloat = 600
     @State private var didInitializePosition = false
+
+    @State private var activeSelection: ActivePageSelection?
+    @State private var macDictionaryAction: (() -> Void)?
+    #if os(iOS)
+    @State private var iosDictionaryTerm: IdentifiableLookupTerm?
+    #endif
+    @State private var activeResultPanel: TextSelectionResultPanel?
+
+    private let selectionChunker = SentenceChunker()
+    private let selectionActions = TextSelectionActionRegistry.defaultActions()
 
     @FocusState private var isReaderFocused: Bool
 
@@ -142,6 +163,10 @@ struct ReaderView: View {
             }
         }
         #if os(iOS)
+        .sheet(item: $iosDictionaryTerm) { lookup in
+            DictionaryLookupSheet(term: lookup.term)
+                .ignoresSafeArea()
+        }
         .sheet(isPresented: $isAppearancePresented) {
             NavigationStack {
                 ScrollView {
@@ -199,6 +224,7 @@ struct ReaderView: View {
             await loadCurrentChapter(initialAnchor: book.map { PageAnchor(paragraphIndex: $0.position.paragraphIndex, charOffset: $0.position.charOffset) })
         }
         .onChange(of: appearance) { _, _ in
+            clearSelection()
             repaginate(preserving: currentPage?.anchor)
         }
         .onChange(of: playback.activePosition) { _, newPos in
@@ -261,7 +287,9 @@ struct ReaderView: View {
                     pageContentContainer
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
+                        #if os(iOS)
                         .gesture(readerSwipeGesture)
+                        #endif
                         .onGeometryChange(for: CGFloat.self) { proxy in
                             proxy.size.height
                         } action: { newHeight in
@@ -270,7 +298,9 @@ struct ReaderView: View {
 
                     #if os(iOS)
                     // Left/right screen-edge tap zones for iOS page turning.
-                    edgeNavigationOverlay
+                    if activeSelection == nil {
+                        edgeNavigationOverlay
+                    }
                     #endif
                 }
             }
@@ -291,7 +321,7 @@ struct ReaderView: View {
             ZStack {
                 if let flip = flipState {
                     // Stationary underlying destination/source page.
-                    renderPageSurface(flip.basePage)
+                    renderPageSurface(flip.basePage, interactive: false)
 
                     // Rotating book page anchored on the left spine edge.
                     let angle: Double = flip.direction == .forward
@@ -301,7 +331,7 @@ struct ReaderView: View {
                         ? 0.24 * flipProgress
                         : 0.24 * (1.0 - flipProgress)
 
-                    renderPageSurface(flip.turningPage)
+                    renderPageSurface(flip.turningPage, interactive: false)
                         .overlay(
                             LinearGradient(
                                 colors: [Color.clear, Color.black.opacity(foldOpacity)],
@@ -324,9 +354,30 @@ struct ReaderView: View {
                         )
                         .opacity(flip.direction == .forward ? max(0, 1.0 - max(0, flipProgress - 0.85) * 6.5) : 1.0)
                 } else if let page = currentPage {
-                    renderPageSurface(page)
+                    renderPageSurface(page, interactive: true)
+                }
+
+                if let selection = activeSelection, flipState == nil {
+                    let barWidth: CGFloat = 264
+                    let halfWidth = barWidth / 2
+                    let maxX = max(halfWidth + 8, textAreaSize.width - halfWidth - 8)
+                    let posX = min(max(selection.anchorRect.midX, halfWidth + 8), maxX)
+                    let showAbove = selection.anchorRect.minY >= 56
+                    let posY = showAbove
+                        ? selection.anchorRect.minY - 26
+                        : selection.anchorRect.maxY + 26
+
+                    TextSelectionPopoverBar(
+                        context: selection.context,
+                        actions: selectionActions,
+                        host: selectionActionHost,
+                        theme: theme
+                    )
+                    .position(x: posX, y: posY)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
+            .coordinateSpace(name: "readerPageSurface")
             .frame(maxWidth: CGFloat(appearance.maxContentWidth), maxHeight: .infinity)
             .padding(.horizontal, horizontalPadding)
             .padding(.top, topPadding)
@@ -362,7 +413,7 @@ struct ReaderView: View {
         }
     }
 
-    private func renderPageSurface(_ page: ReaderPage) -> some View {
+    private func renderPageSurface(_ page: ReaderPage, interactive: Bool) -> some View {
         let isImageOnlyPage = !page.items.isEmpty && page.items.allSatisfy {
             if case .image = $0 { return true }
             return false
@@ -370,6 +421,12 @@ struct ReaderView: View {
 
         return ZStack(alignment: .leading) {
             PaperBackgroundView(theme: theme)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if interactive && activeSelection != nil {
+                        clearSelection()
+                    }
+                }
 
             VStack(alignment: .leading, spacing: CGFloat(appearance.paragraphSpacing)) {
                 if isImageOnlyPage {
@@ -382,14 +439,47 @@ struct ReaderView: View {
                         let isActiveParagraph = playback.activeBookID == bookID
                             && playback.activePosition?.chapterIndex == slice.chapterIndex
                             && playback.activePosition?.paragraphIndex == slice.paragraphIndex
-                        SliceRowView(
-                            slice: slice,
-                            appearance: appearance,
-                            theme: theme,
-                            isActive: isActiveParagraph,
-                            activeSentenceRange: isActiveParagraph ? playback.activeSentenceRange : nil
-                        ) {
-                            handleSliceTap(slice)
+                        let activeRange = isActiveParagraph ? playback.activeSentenceRange : nil
+
+                        if interactive {
+                            InteractiveSliceRowView(
+                                slice: slice,
+                                appearance: appearance,
+                                theme: theme,
+                                isActive: isActiveParagraph,
+                                activeSentenceRange: activeRange,
+                                selectedLocalRange: activeSelection?.sliceID == slice.id
+                                    ? activeSelection?.context.sliceCharRange
+                                    : nil,
+                                isSelectionOwner: activeSelection?.sliceID == slice.id,
+                                onSelection: { localSelection, frameInSurface, dictAction in
+                                    handleTextSelection(
+                                        slice: slice,
+                                        localSelection: localSelection,
+                                        frameInSurface: frameInSurface,
+                                        dictionaryAction: dictAction
+                                    )
+                                },
+                                onClearSelection: {
+                                    if activeSelection != nil {
+                                        clearSelection()
+                                    }
+                                },
+                                onTapActiveSentence: {
+                                    handleActiveSentenceTap(slice)
+                                },
+                                onKeyboardCommand: { command in
+                                    handleKeyboardCommand(command)
+                                }
+                            )
+                        } else {
+                            SliceRowView(
+                                slice: slice,
+                                appearance: appearance,
+                                theme: theme,
+                                isActive: isActiveParagraph,
+                                activeSentenceRange: activeRange
+                            )
                         }
                     case .image(let imageSlice):
                         ChapterImageSliceView(
@@ -577,6 +667,7 @@ struct ReaderView: View {
         targetChapter: ChapterContent?,
         targetPages: [ReaderPage]
     ) {
+        clearSelection()
         isAnimatingFlip = true
         flipProgress = 0
         flipState = transition
@@ -614,6 +705,7 @@ struct ReaderView: View {
         startAtEnd: Bool = false,
         searchDirection: Int = 1
     ) async {
+        clearSelection()
         loadError = nil
         do {
             let loaded = try await library.loadChapter(bookID: bookID, chapterIndex: currentChapterIndex)
@@ -747,6 +839,7 @@ struct ReaderView: View {
         guard let book, book.totalChapters > 0 else { return }
         let target = min(max(currentChapterIndex + delta, 0), book.totalChapters - 1)
         guard target != currentChapterIndex else { return }
+        clearSelection()
         currentChapterIndex = target
         library.updatePosition(ReadingPosition(chapterIndex: target, paragraphIndex: 0), for: bookID)
         Task {
@@ -754,38 +847,136 @@ struct ReaderView: View {
         }
     }
 
-    private func handleSliceTap(_ slice: PageParagraphSlice) {
+    private func handleActiveSentenceTap(_ slice: PageParagraphSlice) {
         let position = ReadingPosition(
             chapterIndex: slice.chapterIndex,
             paragraphIndex: slice.paragraphIndex,
             charOffset: slice.charRange.lowerBound
         )
-
-        if sliceContainsActiveSentence(slice) {
-            Task {
-                await playback.togglePlayPause(bookID: bookID, fallbackPosition: position)
-            }
-            return
-        }
-
-        library.updatePosition(position, for: bookID)
         Task {
-            await playback.play(bookID: bookID, from: position, sentenceIndex: 0)
+            await playback.togglePlayPause(bookID: bookID, fallbackPosition: position)
         }
     }
 
-    private func sliceContainsActiveSentence(_ slice: PageParagraphSlice) -> Bool {
-        guard playback.activeBookID == bookID,
-              playback.state.isActive,
-              let activePos = playback.activePosition,
-              activePos.chapterIndex == slice.chapterIndex,
-              activePos.paragraphIndex == slice.paragraphIndex else {
-            return false
+    private func handleKeyboardCommand(_ command: ReaderKeyboardCommand) {
+        switch command {
+        case .previousPage:
+            turnPageBackward()
+        case .nextPage:
+            turnPageForward()
+        case .togglePlayback:
+            Task {
+                await playback.togglePlayPause(bookID: bookID, fallbackPosition: currentReadingPosition)
+            }
+        case .dismissSelection:
+            clearSelection()
+            #if os(macOS)
+            isReaderFocused = true
+            #endif
         }
-        guard let activeRange = playback.activeSentenceRange else {
-            return true
+    }
+
+    private func handleTextSelection(
+        slice: PageParagraphSlice,
+        localSelection: LocalTextSelection,
+        frameInSurface: CGRect,
+        dictionaryAction: @escaping () -> Void
+    ) {
+        let text = slice.text
+        let lower = max(0, min(localSelection.charRange.lowerBound, text.count))
+        let upper = max(lower, min(localSelection.charRange.upperBound, text.count))
+        guard lower < upper else {
+            clearSelection()
+            return
         }
-        return activeRange.overlaps(slice.charRange)
+
+        let startIndex = text.index(text.startIndex, offsetBy: lower)
+        let endIndex = text.index(text.startIndex, offsetBy: upper)
+        let selectedText = String(text[startIndex..<endIndex])
+        let paragraphLower = slice.charRange.lowerBound + lower
+        let paragraphUpper = slice.charRange.lowerBound + upper
+
+        let fullParagraph = chapter?.paragraphs.first { $0.paragraphIndex == slice.paragraphIndex }?.text ?? text
+        let resolvedSentence = selectionChunker.sentence(
+            containingCharOffset: paragraphLower,
+            in: fullParagraph
+        )
+
+        let context = TextSelectionContext(
+            bookID: bookID,
+            chapterIndex: slice.chapterIndex,
+            paragraphIndex: slice.paragraphIndex,
+            paragraphCharRange: paragraphLower..<paragraphUpper,
+            sliceCharRange: lower..<upper,
+            selectedText: selectedText,
+            surroundingSentence: resolvedSentence?.span.text ?? selectedText,
+            sentenceIndex: resolvedSentence?.index ?? 0,
+            bookLanguage: detectedBookLanguage
+        )
+
+        let rectInSurface = localSelection.boundingRect.offsetBy(
+            dx: frameInSurface.minX,
+            dy: frameInSurface.minY
+        )
+
+        macDictionaryAction = dictionaryAction
+        activeSelection = ActivePageSelection(
+            sliceID: slice.id,
+            context: context,
+            anchorRect: rectInSurface
+        )
+    }
+
+    private func clearSelection() {
+        activeSelection = nil
+        macDictionaryAction = nil
+    }
+
+    private var selectionActionHost: TextSelectionActionHost {
+        TextSelectionActionHost(
+            copyToPasteboard: { text in
+                #if os(macOS)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                #elseif os(iOS)
+                UIPasteboard.general.string = text
+                #endif
+            },
+            listenFromSelection: { context in
+                let position = ReadingPosition(
+                    chapterIndex: context.chapterIndex,
+                    paragraphIndex: context.paragraphIndex,
+                    charOffset: context.paragraphCharRange.lowerBound
+                )
+                library.updatePosition(position, for: bookID)
+                Task {
+                    await playback.play(
+                        bookID: bookID,
+                        from: position,
+                        sentenceIndex: context.sentenceIndex
+                    )
+                }
+            },
+            lookUpSelection: { context in
+                #if os(macOS)
+                let action = macDictionaryAction
+                clearSelection()
+                action?()
+                #elseif os(iOS)
+                let term = context.selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                clearSelection()
+                if !term.isEmpty {
+                    iosDictionaryTerm = IdentifiableLookupTerm(term: term)
+                }
+                #endif
+            },
+            dismissSelection: {
+                clearSelection()
+            },
+            presentResultPanel: { panel in
+                activeResultPanel = panel
+            }
+        )
     }
 
     private var tocList: some View {
@@ -853,32 +1044,80 @@ private struct ChapterImageSliceView: View {
     }
 }
 
+private struct InteractiveSliceRowView: View {
+    let slice: PageParagraphSlice
+    let appearance: ReaderAppearance
+    let theme: ReaderThemeStyle
+    let isActive: Bool
+    let activeSentenceRange: Range<Int>?
+    let selectedLocalRange: Range<Int>?
+    let isSelectionOwner: Bool
+    let onSelection: (LocalTextSelection, CGRect, @escaping () -> Void) -> Void
+    let onClearSelection: () -> Void
+    let onTapActiveSentence: () -> Void
+    let onKeyboardCommand: (ReaderKeyboardCommand) -> Void
+
+    @State private var frameInSurface: CGRect = .zero
+
+    private var activeSentenceLocalRange: Range<Int>? {
+        guard isActive, let activeSentenceRange else { return nil }
+        let overlapStart = max(activeSentenceRange.lowerBound, slice.charRange.lowerBound)
+        let overlapEnd = min(activeSentenceRange.upperBound, slice.charRange.upperBound)
+        guard overlapStart < overlapEnd else { return nil }
+        let localStart = overlapStart - slice.charRange.lowerBound
+        let localEnd = overlapEnd - slice.charRange.lowerBound
+        guard localStart >= 0, localEnd <= slice.text.count, localStart < localEnd else {
+            return nil
+        }
+        return localStart..<localEnd
+    }
+
+    var body: some View {
+        SelectableParagraphTextView(
+            slice: slice,
+            appearance: appearance,
+            theme: theme,
+            activeSentenceLocalRange: activeSentenceLocalRange,
+            selectedLocalRange: selectedLocalRange,
+            isSelectionOwner: isSelectionOwner,
+            onSelection: { localSelection, dictAction in
+                onSelection(localSelection, frameInSurface, dictAction)
+            },
+            onClearSelection: onClearSelection,
+            onTapActiveSentence: onTapActiveSentence,
+            onKeyboardCommand: onKeyboardCommand
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("readerPageSurface"))
+        } action: { newFrame in
+            frameInSurface = newFrame
+        }
+    }
+}
+
 private struct SliceRowView: View {
     let slice: PageParagraphSlice
     let appearance: ReaderAppearance
     let theme: ReaderThemeStyle
     let isActive: Bool
     let activeSentenceRange: Range<Int>?
-    let onTap: () -> Void
 
     var body: some View {
-        Button(action: onTap) {
-            Text(attributedText)
-                .font(
-                    .system(
-                        size: CGFloat(slice.isHeading ? appearance.headingFontSize : appearance.fontSize),
-                        weight: slice.isHeading ? .semibold : .regular,
-                        design: appearance.fontDesign.swiftUIDesign
-                    )
+        Text(attributedText)
+            .font(
+                .system(
+                    size: CGFloat(slice.isHeading ? appearance.headingFontSize : appearance.fontSize),
+                    weight: slice.isHeading ? .semibold : .regular,
+                    design: appearance.fontDesign.swiftUIDesign
                 )
-                .foregroundStyle(theme.ink)
-                .lineSpacing(CGFloat(slice.isHeading ? max(4, appearance.lineSpacing * 0.8) : appearance.lineSpacing))
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 2)
-                .padding(.horizontal, 4)
-        }
-        .buttonStyle(.plain)
+            )
+            .foregroundStyle(theme.ink)
+            .lineSpacing(CGFloat(slice.isHeading ? max(4, appearance.lineSpacing * 0.8) : appearance.lineSpacing))
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 2)
+            .padding(.horizontal, 4)
     }
 
     private var attributedText: AttributedString {

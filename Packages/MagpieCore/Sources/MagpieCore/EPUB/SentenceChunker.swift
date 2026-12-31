@@ -89,6 +89,23 @@ public struct SentenceChunker: Sendable {
         return result
     }
 
+    public func sentence(
+        containingCharOffset charOffset: Int,
+        in paragraph: String
+    ) -> (index: Int, span: SentenceSpan)? {
+        let spans = split(paragraph)
+        guard !spans.isEmpty else { return nil }
+        let offset = max(0, charOffset)
+        if let exact = spans.enumerated().first(where: { $0.element.range.contains(offset) }) {
+            return (exact.offset, exact.element)
+        }
+        if let next = spans.enumerated().first(where: { $0.element.range.lowerBound >= offset }) {
+            return (next.offset, next.element)
+        }
+        let lastIndex = spans.count - 1
+        return (lastIndex, spans[lastIndex])
+    }
+
     private func advanceClosingCharacters(_ chars: [Character], from start: Int) -> Int {
         var index = start
         while index < chars.count && Self.closingCharacters.contains(chars[index]) {
