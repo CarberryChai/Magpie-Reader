@@ -60,8 +60,6 @@ struct ReaderView: View {
     private let selectionChunker = SentenceChunker()
     private let selectionActions = TextSelectionActionRegistry.defaultActions()
 
-    @FocusState private var isReaderFocused: Bool
-
     private var book: BookRecord? {
         library.book(for: bookID)
     }
@@ -118,9 +116,16 @@ struct ReaderView: View {
         #else
         .toolbar(isChromeVisible ? .visible : .hidden, for: .windowToolbar)
         .background(
-            CommandTapMonitor {
-                toggleChrome()
-            }
+            CommandTapMonitor(
+                isKeyboardNavigationEnabled: !isTOCPresented && !isAppearancePresented,
+                hasActiveSelection: activeSelection != nil,
+                onCommandTap: {
+                    toggleChrome()
+                },
+                onKeyboardCommand: { command in
+                    handleKeyboardCommand(command)
+                }
+            )
         )
         #endif
         .toolbar {
@@ -187,40 +192,12 @@ struct ReaderView: View {
             .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
         #endif
-        #if os(macOS)
-        .focusable()
-        .focused($isReaderFocused)
-        .focusEffectDisabled()
-        .onKeyPress(.leftArrow) {
-            turnPageBackward()
-            return .handled
-        }
-        .onKeyPress(.rightArrow) {
-            turnPageForward()
-            return .handled
-        }
-        .onKeyPress(.space) {
-            Task {
-                await playback.togglePlayPause(bookID: bookID, fallbackPosition: currentReadingPosition)
-            }
-            return .handled
-        }
-        .onChange(of: isAppearancePresented) { _, presented in
-            if !presented { isReaderFocused = true }
-        }
-        .onChange(of: isTOCPresented) { _, presented in
-            if !presented { isReaderFocused = true }
-        }
-        #endif
         .task(id: bookID) {
             if !didInitializePosition, let book {
                 didInitializePosition = true
                 currentChapterIndex = min(max(book.position.chapterIndex, 0), max(book.totalChapters - 1, 0))
                 library.markOpened(bookID: bookID)
             }
-            #if os(macOS)
-            isReaderFocused = true
-            #endif
             await loadCurrentChapter(initialAnchor: book.map { PageAnchor(paragraphIndex: $0.position.paragraphIndex, charOffset: $0.position.charOffset) })
         }
         .onChange(of: appearance) { _, _ in
@@ -467,9 +444,6 @@ struct ReaderView: View {
                                 },
                                 onTapActiveSentence: {
                                     handleActiveSentenceTap(slice)
-                                },
-                                onKeyboardCommand: { command in
-                                    handleKeyboardCommand(command)
                                 }
                             )
                         } else {
@@ -870,9 +844,6 @@ struct ReaderView: View {
             }
         case .dismissSelection:
             clearSelection()
-            #if os(macOS)
-            isReaderFocused = true
-            #endif
         }
     }
 
@@ -1055,7 +1026,6 @@ private struct InteractiveSliceRowView: View {
     let onSelection: (LocalTextSelection, CGRect, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
-    let onKeyboardCommand: (ReaderKeyboardCommand) -> Void
 
     @State private var frameInSurface: CGRect = .zero
 
@@ -1084,8 +1054,7 @@ private struct InteractiveSliceRowView: View {
                 onSelection(localSelection, frameInSurface, dictAction)
             },
             onClearSelection: onClearSelection,
-            onTapActiveSentence: onTapActiveSentence,
-            onKeyboardCommand: onKeyboardCommand
+            onTapActiveSentence: onTapActiveSentence
         )
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: CGRect.self) { proxy in

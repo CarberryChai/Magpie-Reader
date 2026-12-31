@@ -138,7 +138,6 @@ struct SelectableParagraphTextView: NSViewRepresentable {
     let onSelection: (LocalTextSelection, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
-    let onKeyboardCommand: (ReaderKeyboardCommand) -> Void
 
     final class Coordinator {
         struct ContentKey: Equatable {
@@ -180,7 +179,6 @@ struct SelectableParagraphTextView: NSViewRepresentable {
         nsView.onSelection = onSelection
         nsView.onClearSelection = onClearSelection
         nsView.onTapActiveSentence = onTapActiveSentence
-        nsView.onKeyboardCommand = onKeyboardCommand
         nsView.selectedTextAttributes = [
             .backgroundColor: NSColor(theme.accent.opacity(0.24)),
         ]
@@ -257,7 +255,6 @@ final class ReaderParagraphNSTextView: NSTextView {
     var onSelection: ((LocalTextSelection, @escaping () -> Void) -> Void)?
     var onClearSelection: (() -> Void)?
     var onTapActiveSentence: (() -> Void)?
-    var onKeyboardCommand: ((ReaderKeyboardCommand) -> Void)?
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
@@ -307,22 +304,6 @@ final class ReaderParagraphNSTextView: NSTextView {
         }
     }
 
-    override func keyDown(with event: NSEvent) {
-        switch event.keyCode {
-        case 123: // Left arrow
-            onKeyboardCommand?(.previousPage)
-        case 124: // Right arrow
-            onKeyboardCommand?(.nextPage)
-        case 49: // Space
-            onKeyboardCommand?(.togglePlayback)
-        case 53: // Escape
-            setSelectedRange(NSRange(location: 0, length: 0))
-            onKeyboardCommand?(.dismissSelection)
-        default:
-            super.keyDown(with: event)
-        }
-    }
-
     private func boundingRect(for nsRange: NSRange) -> CGRect? {
         guard let layoutManager, let textContainer else { return nil }
         layoutManager.ensureLayout(for: textContainer)
@@ -345,7 +326,6 @@ struct SelectableParagraphTextView: UIViewRepresentable {
     let onSelection: (LocalTextSelection, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
-    let onKeyboardCommand: (ReaderKeyboardCommand) -> Void
 
     final class Coordinator {
         struct ContentKey: Equatable {
