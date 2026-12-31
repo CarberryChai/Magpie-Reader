@@ -113,6 +113,74 @@ private enum ParagraphTextStyling {
         return max(20, ceil(used.height) + verticalInset * 2)
     }
 
+    @MainActor
+    static func renderImage(
+        for attributedString: NSAttributedString,
+        width: CGFloat,
+        horizontalInset: CGFloat,
+        verticalInset: CGFloat,
+        scale: CGFloat
+    ) -> (image: CGImage, size: CGSize)? {
+        let safeWidth = max(1, width)
+        let safeScale = max(1, scale)
+        let storage = NSTextStorage(attributedString: attributedString)
+        let layoutManager = NSLayoutManager()
+        let containerWidth = max(1, safeWidth - horizontalInset * 2)
+        let textContainer = NSTextContainer(size: CGSize(width: containerWidth, height: .greatestFiniteMagnitude))
+        textContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(textContainer)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        let height = max(20, ceil(used.height) + verticalInset * 2)
+        let size = CGSize(width: safeWidth, height: height)
+        let glyphRange = layoutManager.glyphRange(for: textContainer)
+
+        #if os(macOS)
+        let pixelWidth = max(1, Int(ceil(safeWidth * safeScale)))
+        let pixelHeight = max(1, Int(ceil(height * safeScale)))
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: pixelWidth,
+                  height: pixelHeight,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+              ) else {
+            return nil
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        ctx.scaleBy(x: safeScale, y: safeScale)
+        ctx.translateBy(x: 0, y: height)
+        ctx.scaleBy(x: 1, y: -1)
+
+        let previousContext = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        defer { NSGraphicsContext.current = previousContext }
+
+        let origin = NSPoint(x: horizontalInset, y: verticalInset)
+        layoutManager.drawBackground(forGlyphRange: glyphRange, at: origin)
+        layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
+        guard let image = ctx.makeImage() else { return nil }
+        return (image, size)
+        #elseif os(iOS)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = safeScale
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let rendered = renderer.image { _ in
+            let origin = CGPoint(x: horizontalInset, y: verticalInset)
+            layoutManager.drawBackground(forGlyphRange: glyphRange, at: origin)
+            layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
+        }
+        guard let cgImage = rendered.cgImage else { return nil }
+        return (cgImage, size)
+        #endif
+    }
+
     private static func makeFont(size: CGFloat, isHeading: Bool, design: ReaderFontDesign) -> PlatformFont {
         switch design {
         case .serif:
@@ -127,6 +195,94 @@ private enum ParagraphTextStyling {
     }
 }
 
+@MainActor
+private final class RenderedSliceBox {
+    let image: CGImage
+    let size: CGSize
+
+    init(image: CGImage, size: CGSize) {
+        self.image = image
+        self.size = size
+    }
+}
+
+@MainActor
+private enum StaticParagraphRenderCache {
+    static let cache: NSCache<NSString, RenderedSliceBox> = {
+        let cache = NSCache<NSString, RenderedSliceBox>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    static func rendered(
+        slice: PageParagraphSlice,
+        appearance: ReaderAppearance,
+        theme: ReaderThemeStyle,
+        activeSentenceLocalRange: Range<Int>?,
+        width: CGFloat,
+        scale: CGFloat
+    ) -> (image: CGImage, size: CGSize)? {
+        let safeWidth = max(1, width)
+        let safeScale = max(1, scale)
+        let quantizedWidth = (safeWidth * 2).rounded() / 2
+        let rangeKey = activeSentenceLocalRange.map { "\($0.lowerBound)-\($0.upperBound)" } ?? "none"
+        let key = "\(slice.id)|\(slice.text.count)|\(slice.text.hashValue)|\(slice.isHeading)|\(appearance.fontSize)|\(appearance.headingFontSize)|\(appearance.lineSpacing)|\(appearance.fontDesign.rawValue)|\(appearance.themeID.rawValue)|\(rangeKey)|\(quantizedWidth)|\(safeScale)" as NSString
+
+        if let cached = cache.object(forKey: key) {
+            return (cached.image, cached.size)
+        }
+
+        let attributed = ParagraphTextStyling.attributedString(
+            slice: slice,
+            appearance: appearance,
+            theme: theme,
+            activeSentenceLocalRange: activeSentenceLocalRange,
+            selectedLocalRange: nil
+        )
+        guard let result = ParagraphTextStyling.renderImage(
+            for: attributed,
+            width: safeWidth,
+            horizontalInset: 4,
+            verticalInset: 2,
+            scale: safeScale
+        ) else {
+            return nil
+        }
+        cache.setObject(RenderedSliceBox(image: result.image, size: result.size), forKey: key)
+        return result
+    }
+}
+
+/// Renders a paragraph slice into a cached TextKit 1 snapshot matching
+/// `SelectableParagraphTextView` pixel-for-pixel during page-flip animations.
+struct StaticParagraphSliceView: View {
+    let slice: PageParagraphSlice
+    let appearance: ReaderAppearance
+    let theme: ReaderThemeStyle
+    let activeSentenceLocalRange: Range<Int>?
+    let width: CGFloat
+
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        let safeScale = max(1, displayScale)
+        if let rendered = StaticParagraphRenderCache.rendered(
+            slice: slice,
+            appearance: appearance,
+            theme: theme,
+            activeSentenceLocalRange: activeSentenceLocalRange,
+            width: width,
+            scale: safeScale
+        ) {
+            Image(decorative: rendered.image, scale: safeScale)
+                .frame(width: rendered.size.width, height: rendered.size.height, alignment: .topLeading)
+        } else {
+            Color.clear
+                .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
+        }
+    }
+}
+
 #if os(macOS)
 struct SelectableParagraphTextView: NSViewRepresentable {
     let slice: PageParagraphSlice
@@ -135,6 +291,7 @@ struct SelectableParagraphTextView: NSViewRepresentable {
     let activeSentenceLocalRange: Range<Int>?
     let selectedLocalRange: Range<Int>?
     let isSelectionOwner: Bool
+    let preferredWidth: CGFloat
     let onSelection: (LocalTextSelection, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
@@ -167,6 +324,10 @@ struct SelectableParagraphTextView: NSViewRepresentable {
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.heightTracksTextView = false
+        if preferredWidth > 0 {
+            let targetWidth = max(1, preferredWidth - textView.textContainerInset.width * 2)
+            textView.textContainer?.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+        }
         textView.isAutomaticLinkDetectionEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
@@ -182,6 +343,13 @@ struct SelectableParagraphTextView: NSViewRepresentable {
         nsView.selectedTextAttributes = [
             .backgroundColor: NSColor(theme.accent.opacity(0.24)),
         ]
+        if preferredWidth > 0, let textContainer = nsView.textContainer {
+            let targetWidth = max(1, preferredWidth - nsView.textContainerInset.width * 2)
+            if abs(textContainer.containerSize.width - targetWidth) > 0.5
+                || textContainer.containerSize.height != .greatestFiniteMagnitude {
+                textContainer.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+            }
+        }
 
         let key = Coordinator.ContentKey(
             sliceID: slice.id,
@@ -222,6 +390,8 @@ struct SelectableParagraphTextView: NSViewRepresentable {
         let measureWidth: CGFloat
         if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
             measureWidth = proposedWidth
+        } else if preferredWidth > 0 {
+            measureWidth = preferredWidth
         } else if nsView.bounds.width > 40 {
             measureWidth = nsView.bounds.width
         } else {
@@ -323,6 +493,7 @@ struct SelectableParagraphTextView: UIViewRepresentable {
     let activeSentenceLocalRange: Range<Int>?
     let selectedLocalRange: Range<Int>?
     let isSelectionOwner: Bool
+    let preferredWidth: CGFloat
     let onSelection: (LocalTextSelection, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
@@ -351,6 +522,9 @@ struct SelectableParagraphTextView: UIViewRepresentable {
         textContainer.lineFragmentPadding = 0
         textContainer.widthTracksTextView = true
         textContainer.heightTracksTextView = false
+        if preferredWidth > 0 {
+            textContainer.size = CGSize(width: max(1, preferredWidth - 8), height: .greatestFiniteMagnitude)
+        }
         layoutManager.addTextContainer(textContainer)
         storage.addLayoutManager(layoutManager)
 
@@ -372,6 +546,13 @@ struct SelectableParagraphTextView: UIViewRepresentable {
         uiView.onSelection = onSelection
         uiView.onClearSelection = onClearSelection
         uiView.onTapActiveSentence = onTapActiveSentence
+        if preferredWidth > 0 {
+            let targetWidth = max(1, preferredWidth - uiView.textContainerInset.left - uiView.textContainerInset.right)
+            if abs(uiView.textContainer.size.width - targetWidth) > 0.5
+                || uiView.textContainer.size.height != .greatestFiniteMagnitude {
+                uiView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
+            }
+        }
 
         let key = Coordinator.ContentKey(
             sliceID: slice.id,
@@ -402,6 +583,8 @@ struct SelectableParagraphTextView: UIViewRepresentable {
         let measureWidth: CGFloat
         if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
             measureWidth = proposedWidth
+        } else if preferredWidth > 0 {
+            measureWidth = preferredWidth
         } else if uiView.bounds.width > 40 {
             measureWidth = uiView.bounds.width
         } else {

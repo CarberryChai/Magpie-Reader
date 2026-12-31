@@ -38,6 +38,7 @@ struct ReaderView: View {
     @State private var pages: [ReaderPage] = []
     @State private var currentPageIndex = 0
     @State private var textAreaSize: CGSize = CGSize(width: 560, height: 520)
+    @State private var surfaceWidth: CGFloat = 560
 
     @State private var flipState: FlipTransitionState?
     @State private var flipProgress: Double = 0
@@ -296,10 +297,14 @@ struct ReaderView: View {
 
         return VStack(spacing: 0) {
             ZStack {
-                if let flip = flipState {
-                    // Stationary underlying destination/source page.
-                    renderPageSurface(flip.basePage, interactive: false)
+                let basePage = flipState?.basePage ?? currentPage
+                if let basePage {
+                    renderPageSurface(basePage, interactive: true)
+                        .id(basePage.id)
+                        .allowsHitTesting(flipState == nil)
+                }
 
+                if let flip = flipState {
                     // Rotating book page anchored on the left spine edge.
                     let angle: Double = flip.direction == .forward
                         ? -90.0 * flipProgress
@@ -309,6 +314,8 @@ struct ReaderView: View {
                         : 0.24 * (1.0 - flipProgress)
 
                     renderPageSurface(flip.turningPage, interactive: false)
+                        .id("turning:\(flip.turningPage.id)")
+                        .allowsHitTesting(false)
                         .overlay(
                             LinearGradient(
                                 colors: [Color.clear, Color.black.opacity(foldOpacity)],
@@ -330,8 +337,6 @@ struct ReaderView: View {
                             perspective: 0.42
                         )
                         .opacity(flip.direction == .forward ? max(0, 1.0 - max(0, flipProgress - 0.85) * 6.5) : 1.0)
-                } else if let page = currentPage {
-                    renderPageSurface(page, interactive: true)
                 }
 
                 if let selection = activeSelection, flipState == nil {
@@ -366,6 +371,9 @@ struct ReaderView: View {
                     width: max(120, newSize.width - horizontalPadding * 2),
                     height: max(120, newSize.height - topPadding - 8)
                 )
+                if abs(inner.width - surfaceWidth) > 0.5 {
+                    surfaceWidth = inner.width
+                }
                 if abs(inner.width - textAreaSize.width) > 4 || abs(inner.height - textAreaSize.height) > 4 {
                     textAreaSize = inner
                     repaginate(preserving: currentPage?.anchor)
@@ -418,6 +426,7 @@ struct ReaderView: View {
                             && playback.activePosition?.paragraphIndex == slice.paragraphIndex
                         let activeRange = isActiveParagraph ? playback.activeSentenceRange : nil
 
+                        let effectiveSurfaceWidth = max(120, surfaceWidth)
                         if interactive {
                             InteractiveSliceRowView(
                                 slice: slice,
@@ -429,6 +438,7 @@ struct ReaderView: View {
                                     ? activeSelection?.context.sliceCharRange
                                     : nil,
                                 isSelectionOwner: activeSelection?.sliceID == slice.id,
+                                preferredWidth: effectiveSurfaceWidth,
                                 onSelection: { localSelection, frameInSurface, dictAction in
                                     handleTextSelection(
                                         slice: slice,
@@ -452,7 +462,8 @@ struct ReaderView: View {
                                 appearance: appearance,
                                 theme: theme,
                                 isActive: isActiveParagraph,
-                                activeSentenceRange: activeRange
+                                activeSentenceRange: activeRange,
+                                width: effectiveSurfaceWidth
                             )
                         }
                     case .image(let imageSlice):
@@ -1023,6 +1034,7 @@ private struct InteractiveSliceRowView: View {
     let activeSentenceRange: Range<Int>?
     let selectedLocalRange: Range<Int>?
     let isSelectionOwner: Bool
+    let preferredWidth: CGFloat
     let onSelection: (LocalTextSelection, CGRect, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
@@ -1050,6 +1062,7 @@ private struct InteractiveSliceRowView: View {
             activeSentenceLocalRange: activeSentenceLocalRange,
             selectedLocalRange: selectedLocalRange,
             isSelectionOwner: isSelectionOwner,
+            preferredWidth: preferredWidth,
             onSelection: { localSelection, dictAction in
                 onSelection(localSelection, frameInSurface, dictAction)
             },
@@ -1071,47 +1084,29 @@ private struct SliceRowView: View {
     let theme: ReaderThemeStyle
     let isActive: Bool
     let activeSentenceRange: Range<Int>?
+    let width: CGFloat
 
-    var body: some View {
-        Text(attributedText)
-            .font(
-                .system(
-                    size: CGFloat(slice.isHeading ? appearance.headingFontSize : appearance.fontSize),
-                    weight: slice.isHeading ? .semibold : .regular,
-                    design: appearance.fontDesign.swiftUIDesign
-                )
-            )
-            .foregroundStyle(theme.ink)
-            .lineSpacing(CGFloat(slice.isHeading ? max(4, appearance.lineSpacing * 0.8) : appearance.lineSpacing))
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 2)
-            .padding(.horizontal, 4)
-    }
-
-    private var attributedText: AttributedString {
-        var result = AttributedString(slice.text)
-        guard isActive, let activeSentenceRange else { return result }
-
-        // Intersect paragraph sentence range with this slice's character range.
+    private var activeSentenceLocalRange: Range<Int>? {
+        guard isActive, let activeSentenceRange else { return nil }
         let overlapStart = max(activeSentenceRange.lowerBound, slice.charRange.lowerBound)
         let overlapEnd = min(activeSentenceRange.upperBound, slice.charRange.upperBound)
-        guard overlapStart < overlapEnd else { return result }
-
+        guard overlapStart < overlapEnd else { return nil }
         let localStart = overlapStart - slice.charRange.lowerBound
         let localEnd = overlapEnd - slice.charRange.lowerBound
-        let text = slice.text
-        guard localStart >= 0, localEnd <= text.count, localStart < localEnd else {
-            return result
+        guard localStart >= 0, localEnd <= slice.text.count, localStart < localEnd else {
+            return nil
         }
+        return localStart..<localEnd
+    }
 
-        let start = text.index(text.startIndex, offsetBy: localStart)
-        let end = text.index(text.startIndex, offsetBy: localEnd)
-        if let attrStart = AttributedString.Index(start, within: result),
-           let attrEnd = AttributedString.Index(end, within: result) {
-            result[attrStart..<attrEnd].backgroundColor = theme.activeSentenceHighlight
-        }
-        return result
+    var body: some View {
+        StaticParagraphSliceView(
+            slice: slice,
+            appearance: appearance,
+            theme: theme,
+            activeSentenceLocalRange: activeSentenceLocalRange,
+            width: width
+        )
     }
 }
 
