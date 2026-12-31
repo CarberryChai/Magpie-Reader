@@ -1,6 +1,12 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%@ pt" : {
+
+    },
+    "%@%% read" : {
+
+    },
     "%lld pt" : {
       "localizations" : {
         "en" : {
@@ -45,6 +51,25 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已读 %lld%%"
+          }
+        }
+      }
+    },
+    "~%@ MB" : {
+
+    },
+    "~%lld MB" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "~%lld MB"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "约 %lld MB"
           }
         }
       }
@@ -488,6 +513,16 @@
         }
       }
     },
+    "Downloading %@ (%@%%)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Downloading %1$@ (%2$@%%)"
+          }
+        }
+      }
+    },
     "Downloading %@ (%lld%%)" : {
       "localizations" : {
         "en" : {
@@ -503,6 +538,9 @@
           }
         }
       }
+    },
+    "Downloading Neural Engine acceleration (%@%%)…" : {
+
     },
     "Downloading Neural Engine acceleration (%lld%%)…" : {
       "localizations" : {
@@ -926,22 +964,6 @@
         }
       }
     },
-    "Look Up" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Look Up"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "查词典"
-          }
-        }
-      }
-    },
     "Local weights run on-device. For NeuTTS models, run scripts/setup_neutts.sh once to link the native runtime XCFramework." : {
       "localizations" : {
         "en" : {
@@ -954,6 +976,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "本地权重在设备上运行。如需使用 NeuTTS 模型，请先运行一次 scripts/setup_neutts.sh 以链接原生运行时 XCFramework。"
+          }
+        }
+      }
+    },
+    "Look Up" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Look Up"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查词典"
           }
         }
       }
@@ -1264,6 +1302,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "操作失败"
+          }
+        }
+      }
+    },
+    "Page %@ of %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Page %1$@ of %2$@"
           }
         }
       }
@@ -1860,22 +1908,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "宽松"
-          }
-        }
-      }
-    },
-    "~%lld MB" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "~%lld MB"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "约 %lld MB"
           }
         }
       }
