@@ -95,6 +95,24 @@ private enum ParagraphTextStyling {
         return text.distance(from: text.startIndex, to: scalarIndex)
     }
 
+    static func measureHeight(
+        for attributedString: NSAttributedString,
+        width: CGFloat,
+        horizontalInset: CGFloat,
+        verticalInset: CGFloat
+    ) -> CGFloat {
+        let storage = NSTextStorage(attributedString: attributedString)
+        let layoutManager = NSLayoutManager()
+        let containerWidth = max(1, width - horizontalInset * 2)
+        let textContainer = NSTextContainer(size: CGSize(width: containerWidth, height: .greatestFiniteMagnitude))
+        textContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(textContainer)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        return max(20, ceil(used.height) + verticalInset * 2)
+    }
+
     private static func makeFont(size: CGFloat, isHeading: Bool, design: ReaderFontDesign) -> PlatformFont {
         switch design {
         case .serif:
@@ -148,6 +166,8 @@ struct SelectableParagraphTextView: NSViewRepresentable {
         textView.isHorizontallyResizable = false
         textView.textContainerInset = NSSize(width: 4, height: 2)
         textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.heightTracksTextView = false
         textView.isAutomaticLinkDetectionEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
@@ -198,16 +218,36 @@ struct SelectableParagraphTextView: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReaderParagraphNSTextView, context: Context) -> CGSize? {
-        let width = max(40, proposal.width ?? 320)
-        guard let textContainer = nsView.textContainer, let layoutManager = nsView.layoutManager else {
-            return nil
+        if let proposedWidth = proposal.width, proposedWidth <= 0 {
+            return CGSize(width: 0, height: 20)
         }
-        let targetWidth = max(40, width - nsView.textContainerInset.width * 2)
-        textContainer.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
-        layoutManager.ensureLayout(for: textContainer)
-        let used = layoutManager.usedRect(for: textContainer)
-        let height = max(20, ceil(used.height) + nsView.textContainerInset.height * 2)
-        return CGSize(width: width, height: height)
+        let measureWidth: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+            measureWidth = proposedWidth
+        } else if nsView.bounds.width > 40 {
+            measureWidth = nsView.bounds.width
+        } else {
+            measureWidth = 560
+        }
+        let attributed: NSAttributedString
+        if let storage = nsView.textStorage, storage.length > 0 {
+            attributed = storage
+        } else {
+            attributed = ParagraphTextStyling.attributedString(
+                slice: slice,
+                appearance: appearance,
+                theme: theme,
+                activeSentenceLocalRange: activeSentenceLocalRange,
+                selectedLocalRange: nil
+            )
+        }
+        let height = ParagraphTextStyling.measureHeight(
+            for: attributed,
+            width: measureWidth,
+            horizontalInset: nsView.textContainerInset.width,
+            verticalInset: nsView.textContainerInset.height
+        )
+        return CGSize(width: measureWidth, height: height)
     }
 }
 
@@ -218,6 +258,26 @@ final class ReaderParagraphNSTextView: NSTextView {
     var onClearSelection: (() -> Void)?
     var onTapActiveSentence: (() -> Void)?
     var onKeyboardCommand: ((ReaderKeyboardCommand) -> Void)?
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncTextContainerWidth()
+    }
+
+    override func layout() {
+        super.layout()
+        syncTextContainerWidth()
+    }
+
+    private func syncTextContainerWidth() {
+        guard bounds.width > 0, let textContainer else { return }
+        let targetWidth = max(1, bounds.width - textContainerInset.width * 2)
+        if abs(textContainer.containerSize.width - targetWidth) > 0.5
+            || textContainer.containerSize.height != .greatestFiniteMagnitude {
+            textContainer.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+            layoutManager?.ensureLayout(for: textContainer)
+        }
+    }
 
     override func mouseDown(with event: NSEvent) {
         let downPoint = convert(event.locationInWindow, from: nil)
@@ -309,6 +369,8 @@ struct SelectableParagraphTextView: UIViewRepresentable {
         let layoutManager = NSLayoutManager()
         let textContainer = NSTextContainer(size: .zero)
         textContainer.lineFragmentPadding = 0
+        textContainer.widthTracksTextView = true
+        textContainer.heightTracksTextView = false
         layoutManager.addTextContainer(textContainer)
         storage.addLayoutManager(layoutManager)
 
@@ -354,13 +416,36 @@ struct SelectableParagraphTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ReaderParagraphUITextView, context: Context) -> CGSize? {
-        let width = max(40, proposal.width ?? 320)
-        let targetWidth = max(40, width - uiView.textContainerInset.left - uiView.textContainerInset.right)
-        uiView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
-        uiView.layoutManager.ensureLayout(for: uiView.textContainer)
-        let used = uiView.layoutManager.usedRect(for: uiView.textContainer)
-        let height = max(20, ceil(used.height) + uiView.textContainerInset.top + uiView.textContainerInset.bottom)
-        return CGSize(width: width, height: height)
+        if let proposedWidth = proposal.width, proposedWidth <= 0 {
+            return CGSize(width: 0, height: 20)
+        }
+        let measureWidth: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+            measureWidth = proposedWidth
+        } else if uiView.bounds.width > 40 {
+            measureWidth = uiView.bounds.width
+        } else {
+            measureWidth = 560
+        }
+        let attributed: NSAttributedString
+        if uiView.textStorage.length > 0 {
+            attributed = uiView.textStorage
+        } else {
+            attributed = ParagraphTextStyling.attributedString(
+                slice: slice,
+                appearance: appearance,
+                theme: theme,
+                activeSentenceLocalRange: activeSentenceLocalRange,
+                selectedLocalRange: isSelectionOwner ? selectedLocalRange : nil
+            )
+        }
+        let height = ParagraphTextStyling.measureHeight(
+            for: attributed,
+            width: measureWidth,
+            horizontalInset: (uiView.textContainerInset.left + uiView.textContainerInset.right) / 2,
+            verticalInset: (uiView.textContainerInset.top + uiView.textContainerInset.bottom) / 2
+        )
+        return CGSize(width: measureWidth, height: height)
     }
 }
 
@@ -374,6 +459,17 @@ final class ReaderParagraphUITextView: UITextView {
 
     private var anchorWordRange: Range<Int>?
     private var lastEmittedRange: Range<Int>?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0 else { return }
+        let targetWidth = max(1, bounds.width - textContainerInset.left - textContainerInset.right)
+        if abs(textContainer.size.width - targetWidth) > 0.5
+            || textContainer.size.height != .greatestFiniteMagnitude {
+            textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
+            layoutManager.ensureLayout(for: textContainer)
+        }
+    }
 
     func installGestures() {
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
