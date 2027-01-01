@@ -28,12 +28,43 @@ struct ReaderPaginationTests {
         )
         #expect(store.appearance.fontSize == ReaderAppearance.maxFontSize)
         #expect(store.appearance.lineHeightMultiple == ReaderAppearance.minLineHeightMultiple)
+        store.flushPendingSave()
 
         let reloaded = ReaderAppearanceStore(storageDirectory: dir)
         #expect(reloaded.appearance.themeID == .texturedPaper)
         #expect(reloaded.appearance.fontDesign == .sans)
         #expect(reloaded.appearance.measure == .wide)
         #expect(reloaded.appearance.fontSize == ReaderAppearance.maxFontSize)
+    }
+
+    @Test func appearanceStoreDebouncesRapidUpdatesAndPersistsFinalState() async throws {
+        let dir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-appearance-debounce")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("reader_appearance.json")
+        let store = ReaderAppearanceStore(storageDirectory: dir, saveDebounceNanoseconds: 60_000_000)
+        for size in stride(from: 15.0, through: 24.0, by: 1.0) {
+            store.appearance.fontSize = size
+        }
+
+        // Rapid synchronous mutations should not synchronously flush to disk on every step.
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let reloaded = ReaderAppearanceStore(storageDirectory: dir)
+        #expect(reloaded.appearance.fontSize == 24)
+    }
+
+    @Test func multiplierFormattingPreservesHundredthsAndTrimsTrailingZeros() {
+        #expect(ReaderNumberFormatting.formatMultiplier(0.75, suffix: "x") == "0.75x")
+        #expect(ReaderNumberFormatting.formatMultiplier(1.0, suffix: "x") == "1x")
+        #expect(ReaderNumberFormatting.formatMultiplier(1.25, suffix: "x") == "1.25x")
+        #expect(ReaderNumberFormatting.formatMultiplier(1.4, suffix: "×") == "1.4×")
+        #expect(ReaderNumberFormatting.formatMultiplier(1.5, suffix: "x") == "1.5x")
+        #expect(ReaderNumberFormatting.formatMultiplier(1.65, suffix: "×") == "1.65×")
+        #expect(ReaderNumberFormatting.formatMultiplier(1.75, suffix: "x") == "1.75x")
+        #expect(ReaderNumberFormatting.formatMultiplier(1.85, suffix: "×") == "1.85×")
+        #expect(ReaderNumberFormatting.formatMultiplier(2.0, suffix: "×") == "2×")
     }
 
     @Test func paginatorPreservesFullTextAcrossPagesAndAnchorsOnReflow() {

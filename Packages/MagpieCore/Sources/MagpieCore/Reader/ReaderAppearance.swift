@@ -139,22 +139,49 @@ public struct ReaderAppearance: Codable, Equatable, Sendable {
     }
 }
 
+public enum ReaderNumberFormatting {
+    /// Formats a decimal multiplier (such as playback speed or line height) with up to
+    /// 2 fractional digits while trimming trailing zeros (e.g. 1.25 -> "1.25", 1.4 -> "1.4", 2.0 -> "2").
+    public static func formatMultiplier(_ value: Double, suffix: String = "") -> String {
+        let normalized = abs(value) < 0.005 ? 0 : value
+        var formatted = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), normalized)
+        if formatted.contains(".") {
+            while formatted.last == "0" {
+                formatted.removeLast()
+            }
+            if formatted.last == "." {
+                formatted.removeLast()
+            }
+        }
+        return formatted + suffix
+    }
+}
+
 @Observable
 @MainActor
 public final class ReaderAppearanceStore {
+    public static let defaultSaveDebounceNanoseconds: UInt64 = 250_000_000
+
     public var appearance: ReaderAppearance {
         didSet {
             guard appearance != oldValue else { return }
-            save()
+            scheduleSave()
         }
     }
 
     public let storageDirectory: URL
     private let fileURL: URL
+    private let saveDebounceNanoseconds: UInt64
+    private var pendingSaveTask: Task<Void, Never>?
+    private var hasPendingSave = false
 
-    public init(storageDirectory: URL = LibraryStore.defaultStorageDirectory) {
+    public init(
+        storageDirectory: URL = LibraryStore.defaultStorageDirectory,
+        saveDebounceNanoseconds: UInt64 = ReaderAppearanceStore.defaultSaveDebounceNanoseconds
+    ) {
         self.storageDirectory = storageDirectory
         self.fileURL = storageDirectory.appendingPathComponent("reader_appearance.json")
+        self.saveDebounceNanoseconds = saveDebounceNanoseconds
         self.appearance = Self.load(from: storageDirectory.appendingPathComponent("reader_appearance.json"))
     }
 
@@ -170,6 +197,14 @@ public final class ReaderAppearanceStore {
         appearance = ReaderAppearance()
     }
 
+    /// Immediately persists any debounced appearance changes to disk.
+    public func flushPendingSave() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        guard hasPendingSave else { return }
+        saveNow()
+    }
+
     private static func load(from url: URL) -> ReaderAppearance {
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
@@ -179,7 +214,31 @@ public final class ReaderAppearanceStore {
         return decoded
     }
 
-    private func save() {
+    private func scheduleSave() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        hasPendingSave = true
+
+        if saveDebounceNanoseconds == 0 {
+            saveNow()
+            return
+        }
+
+        let delay = saveDebounceNanoseconds
+        pendingSaveTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.pendingSaveTask = nil
+            self.saveNow()
+        }
+    }
+
+    private func saveNow() {
+        hasPendingSave = false
         do {
             try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
             let encoder = JSONEncoder()

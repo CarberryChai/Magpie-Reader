@@ -48,9 +48,29 @@ public enum TextSelectionWordTokenizer {
         tokenizer.string = text
 
         var tokenRanges: [Range<Int>] = []
+        var cursorIndex = text.startIndex
+        var cursorOffset = 0
+
         tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let lower = text.distance(from: text.startIndex, to: range.lowerBound)
-            let upper = text.distance(from: text.startIndex, to: range.upperBound)
+            let lower: Int
+            if range.lowerBound >= cursorIndex {
+                cursorOffset += text.distance(from: cursorIndex, to: range.lowerBound)
+                cursorIndex = range.lowerBound
+                lower = cursorOffset
+            } else {
+                lower = text.distance(from: text.startIndex, to: range.lowerBound)
+            }
+
+            if lower > clampedOffset + 2 {
+                return false
+            }
+
+            let tokenLength = text.distance(from: range.lowerBound, to: range.upperBound)
+            let upper = lower + tokenLength
+            if range.upperBound >= cursorIndex {
+                cursorIndex = range.upperBound
+                cursorOffset = upper
+            }
             if lower < upper {
                 tokenRanges.append(lower..<upper)
             }
