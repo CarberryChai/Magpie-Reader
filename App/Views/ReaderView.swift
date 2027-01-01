@@ -25,6 +25,22 @@ private struct FlipTransitionState: Equatable {
     let targetPageIndex: Int
 }
 
+#if os(iOS)
+@MainActor
+private enum ReaderIdleTimerController {
+    private static var activeLeases: Set<UUID> = []
+
+    static func setActive(_ active: Bool, leaseID: UUID) {
+        if active {
+            activeLeases.insert(leaseID)
+        } else {
+            activeLeases.remove(leaseID)
+        }
+        UIApplication.shared.isIdleTimerDisabled = !activeLeases.isEmpty
+    }
+}
+#endif
+
 struct ReaderView: View {
     let bookID: UUID
 
@@ -59,7 +75,10 @@ struct ReaderView: View {
     @State private var activeSelection: ActivePageSelection?
     @State private var macDictionaryAction: (() -> Void)?
     #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
     @State private var iosDictionaryTerm: IdentifiableLookupTerm?
+    @State private var isReaderVisible = false
+    @State private var idleTimerLeaseID = UUID()
     #endif
 
     private let selectionChunker = SentenceChunker()
@@ -228,7 +247,20 @@ struct ReaderView: View {
             }
             scheduleChapterLoad(chapterIndex: currentChapterIndex, initialAnchor: initialAnchor)
         }
+        #if os(iOS)
+        .onAppear {
+            isReaderVisible = true
+            updateIdleTimer()
+        }
+        .onChange(of: scenePhase) { _, _ in
+            updateIdleTimer()
+        }
+        #endif
         .onDisappear {
+            #if os(iOS)
+            isReaderVisible = false
+            updateIdleTimer()
+            #endif
             chapterLoadTask?.cancel()
             chapterLoadTask = nil
             repaginateTask?.cancel()
@@ -596,6 +628,15 @@ struct ReaderView: View {
             isChromeVisible.toggle()
         }
     }
+
+    #if os(iOS)
+    private func updateIdleTimer() {
+        ReaderIdleTimerController.setActive(
+            isReaderVisible && scenePhase == .active,
+            leaseID: idleTimerLeaseID
+        )
+    }
+    #endif
 
     // MARK: - Page turning & animation
 
