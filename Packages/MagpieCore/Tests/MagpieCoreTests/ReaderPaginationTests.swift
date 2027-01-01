@@ -1,6 +1,11 @@
 import CoreGraphics
 import Foundation
 import Testing
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 @testable import MagpieCore
 
 @Suite("ReaderAppearance & ChapterPaginator")
@@ -137,6 +142,185 @@ struct ReaderPaginationTests {
         )
         #expect(imagePages.count == 1)
         #expect(imagePages[0].items.count == 1)
-        #expect(imagePages[0].anchor == PageAnchor(paragraphIndex: 0, charOffset: 0))
+        #expect(imagePages[0].anchor == PageAnchor(paragraphIndex: 0, charOffset: 0, imageBlockIndex: 0))
+    }
+
+    @Test func paginatorMatchesImageOnlyAndLeadingImagePageAnchors() {
+        let viewport = CGSize(width: 340, height: 420)
+        let img0 = ChapterImage(chapterIndex: 0, blockIndex: 0, archivePath: "OEBPS/p0.jpg", pixelWidth: 600, pixelHeight: 900)
+        let img1 = ChapterImage(chapterIndex: 0, blockIndex: 1, archivePath: "OEBPS/p1.jpg", pixelWidth: 600, pixelHeight: 900)
+        let twoImageChapter = ChapterContent(index: 0, title: "Gallery", paragraphs: [], blocks: [.image(img0), .image(img1)])
+
+        let imagePages = ChapterPaginator.paginate(
+            chapter: twoImageChapter,
+            pageSize: viewport,
+            appearance: ReaderAppearance()
+        )
+        #expect(imagePages.count == 2)
+        if let anchor0 = imagePages[0].anchor {
+            #expect(ChapterPaginator.pageIndex(in: imagePages, containing: anchor0) == 0)
+        } else {
+            Issue.record("Expected anchor on image page 0")
+        }
+        if let anchor1 = imagePages[1].anchor {
+            #expect(ChapterPaginator.pageIndex(in: imagePages, containing: anchor1) == 1)
+        } else {
+            Issue.record("Expected anchor on image page 1")
+        }
+        // Generic anchor without imageBlockIndex should still land on page 0, not page 1.
+        #expect(ChapterPaginator.pageIndex(in: imagePages, containing: PageAnchor(paragraphIndex: 0, charOffset: 0)) == 0)
+
+        // Leading full-page image preceding paragraph 0 must resolve back to page 0, not paragraph 0's page.
+        let p0 = Paragraph(chapterIndex: 0, paragraphIndex: 0, text: "Opening paragraph after the frontispiece illustration.", isHeading: false)
+        let frontispieceChapter = ChapterContent(
+            index: 0,
+            title: "Frontispiece",
+            paragraphs: [p0],
+            blocks: [.image(img0), .paragraph(p0)]
+        )
+        let frontispieceViewport = CGSize(width: 340, height: 220)
+        let mixedPages = ChapterPaginator.paginate(
+            chapter: frontispieceChapter,
+            pageSize: frontispieceViewport,
+            appearance: ReaderAppearance(fontSize: 20, lineHeightMultiple: 1.7)
+        )
+        #expect(mixedPages.count == 2)
+        if let imageAnchor = mixedPages[0].anchor {
+            #expect(ChapterPaginator.pageIndex(in: mixedPages, containing: imageAnchor) == 0)
+        } else {
+            Issue.record("Expected anchor on frontispiece page 0")
+        }
+        if let textAnchor = mixedPages[1].anchor {
+            #expect(ChapterPaginator.pageIndex(in: mixedPages, containing: textAnchor) == 1)
+        } else {
+            Issue.record("Expected anchor on text page 1")
+        }
+    }
+
+    @Test func layoutMetricsParityAndPaginatedSlicesDoNotOverflowPageHeight() {
+        let appearances: [ReaderAppearance] = [
+            ReaderAppearance(fontSize: 14, lineHeightMultiple: 1.35, fontDesign: .serif),
+            ReaderAppearance(fontSize: 18, lineHeightMultiple: 1.65, fontDesign: .serif),
+            ReaderAppearance(fontSize: 24, lineHeightMultiple: 1.9, fontDesign: .sans),
+            ReaderAppearance(fontSize: 28, lineHeightMultiple: 2.1, fontDesign: .sans),
+        ]
+        let viewports: [CGSize] = [
+            CGSize(width: 320, height: 420),
+            CGSize(width: 560, height: 520),
+        ]
+
+        let paragraphs = [
+            Paragraph(chapterIndex: 0, paragraphIndex: 0, text: "第一章 统一排版与分页度量校验", isHeading: true),
+        ] + (1...24).map { idx in
+            Paragraph(
+                chapterIndex: 0,
+                paragraphIndex: idx,
+                text: idx.isMultiple(of: 3)
+                    ? "Short paragraph \(idx) to stress inter-paragraph spacing."
+                    : "第 \(idx) 段混排测试：The quick brown fox jumps over the lazy dog while verifying CoreText and TextKit layout parity across multiple wrapped lines without clipping.",
+                isHeading: false
+            )
+        }
+        let chapter = ChapterContent(index: 0, title: "Parity", paragraphs: paragraphs)
+
+        for appearance in appearances {
+            let metrics = ReaderTextLayoutMetrics(appearance: appearance)
+            #expect(metrics.bodyLineSpacing == CGFloat(appearance.lineSpacing))
+            #expect(metrics.headingLineSpacing == CGFloat(max(4, appearance.lineSpacing * 0.8)))
+            #expect(metrics.paragraphSpacing == CGFloat(appearance.paragraphSpacing))
+            #expect(metrics.effectiveTextWidth(forPageWidth: 560) == 560 - metrics.textContainerHorizontalInset * 2)
+            #expect(metrics.interParagraphSpacing == metrics.paragraphSpacing + metrics.textContainerVerticalInset * 2)
+
+            for viewport in viewports {
+                let pages = ChapterPaginator.paginate(
+                    chapter: chapter,
+                    pageSize: viewport,
+                    appearance: appearance,
+                    metrics: metrics
+                )
+                #expect(!pages.isEmpty)
+                for page in pages {
+                    let renderedHeight = measureRenderedPageHeight(
+                        page: page,
+                        pageWidth: viewport.width,
+                        metrics: metrics
+                    )
+                    #expect(
+                        renderedHeight <= viewport.height,
+                        "Page \(page.pageIndex) overflowed: rendered \(renderedHeight) > viewport \(viewport.height) (fontSize=\(appearance.fontSize), design=\(appearance.fontDesign.rawValue), width=\(viewport.width))"
+                    )
+                }
+            }
+        }
+    }
+
+    private func measureRenderedPageHeight(
+        page: ReaderPage,
+        pageWidth: CGFloat,
+        metrics: ReaderTextLayoutMetrics
+    ) -> CGFloat {
+        var totalHeight: CGFloat = 0
+        for (index, item) in page.items.enumerated() {
+            if index > 0 {
+                totalHeight += metrics.paragraphSpacing
+            }
+            switch item {
+            case .text(let slice):
+                totalHeight += measureSliceHeightWithTextKit(slice: slice, pageWidth: pageWidth, metrics: metrics)
+            case .image(let img):
+                totalHeight += img.displayHeight
+            }
+        }
+        return totalHeight
+    }
+
+    private func measureSliceHeightWithTextKit(
+        slice: PageParagraphSlice,
+        pageWidth: CGFloat,
+        metrics: ReaderTextLayoutMetrics
+    ) -> CGFloat {
+        #if canImport(AppKit)
+        let fontSize = metrics.fontSize(isHeading: slice.isHeading)
+        let font: NSFont
+        switch metrics.fontDesign {
+        case .serif:
+            let name = slice.isHeading ? "Georgia-Bold" : "Georgia"
+            font = NSFont(name: name, size: fontSize) ?? NSFont.systemFont(ofSize: fontSize, weight: slice.isHeading ? .semibold : .regular)
+        case .sans:
+            font = NSFont.systemFont(ofSize: fontSize, weight: slice.isHeading ? .semibold : .regular)
+        }
+        #elseif canImport(UIKit)
+        let fontSize = metrics.fontSize(isHeading: slice.isHeading)
+        let font: UIFont
+        switch metrics.fontDesign {
+        case .serif:
+            let name = slice.isHeading ? "Georgia-Bold" : "Georgia"
+            font = UIFont(name: name, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize, weight: slice.isHeading ? .semibold : .regular)
+        case .sans:
+            font = UIFont.systemFont(ofSize: fontSize, weight: slice.isHeading ? .semibold : .regular)
+        }
+        #endif
+
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = metrics.lineSpacing(isHeading: slice.isHeading)
+        paragraphStyle.lineBreakMode = .byWordWrapping
+
+        let attributed = NSAttributedString(
+            string: slice.text,
+            attributes: [
+                .font: font,
+                .paragraphStyle: paragraphStyle,
+            ]
+        )
+        let storage = NSTextStorage(attributedString: attributed)
+        let layoutManager = NSLayoutManager()
+        let containerWidth = metrics.effectiveTextWidth(forPageWidth: pageWidth)
+        let textContainer = NSTextContainer(size: CGSize(width: containerWidth, height: .greatestFiniteMagnitude))
+        textContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(textContainer)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        return max(20, ceil(used.height) + metrics.textContainerVerticalInset * 2)
     }
 }

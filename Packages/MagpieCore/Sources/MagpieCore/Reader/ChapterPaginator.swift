@@ -1,14 +1,21 @@
 import CoreGraphics
 import CoreText
 import Foundation
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 public struct PageAnchor: Equatable, Sendable {
     public let paragraphIndex: Int
     public let charOffset: Int
+    public let imageBlockIndex: Int?
 
-    public init(paragraphIndex: Int, charOffset: Int = 0) {
+    public init(paragraphIndex: Int, charOffset: Int = 0, imageBlockIndex: Int? = nil) {
         self.paragraphIndex = paragraphIndex
         self.charOffset = max(0, charOffset)
+        self.imageBlockIndex = imageBlockIndex
     }
 }
 
@@ -115,13 +122,21 @@ public struct ReaderPage: Identifiable, Equatable, Sendable {
     }
 
     public var anchor: PageAnchor? {
-        if let firstText = slices.first {
-            return PageAnchor(paragraphIndex: firstText.paragraphIndex, charOffset: firstText.charRange.lowerBound)
+        switch items.first {
+        case .text(let firstText):
+            return PageAnchor(
+                paragraphIndex: firstText.paragraphIndex,
+                charOffset: firstText.charRange.lowerBound
+            )
+        case .image(let img):
+            return PageAnchor(
+                paragraphIndex: img.anchorParagraphIndex,
+                charOffset: 0,
+                imageBlockIndex: img.blockIndex
+            )
+        case nil:
+            return nil
         }
-        if case .image(let img)? = items.first {
-            return PageAnchor(paragraphIndex: img.anchorParagraphIndex, charOffset: 0)
-        }
-        return nil
     }
 }
 
@@ -137,23 +152,26 @@ public struct ChapterPaginator: Sendable {
     public static func paginate(
         chapter: ChapterContent,
         pageSize: CGSize,
-        appearance: ReaderAppearance
+        appearance: ReaderAppearance,
+        metrics: ReaderTextLayoutMetrics? = nil
     ) -> [ReaderPage] {
         guard !chapter.blocks.isEmpty else { return [] }
 
-        let safeWidth = max(120, pageSize.width)
-        let safeHeight = max(80, pageSize.height * 0.90)
+        let layoutMetrics = metrics ?? ReaderTextLayoutMetrics(appearance: appearance)
+        let safePageWidth = max(120, pageSize.width)
+        let safeWidth = layoutMetrics.effectiveTextWidth(forPageWidth: safePageWidth)
+        let safeHeight = layoutMetrics.effectivePageHeight(forPageHeight: pageSize.height)
 
-        let bodyFont = makeFont(size: appearance.fontSize, isHeading: false, design: appearance.fontDesign)
-        let headingFont = makeFont(size: appearance.headingFontSize, isHeading: true, design: appearance.fontDesign)
+        let bodyFont = makeFont(size: layoutMetrics.bodyFontSize, isHeading: false, design: layoutMetrics.fontDesign)
+        let headingFont = makeFont(size: layoutMetrics.headingFontSize, isHeading: true, design: layoutMetrics.fontDesign)
 
         let bodyStyle = makeParagraphStyle(
-            lineSpacing: appearance.lineSpacing + 1.5,
-            paragraphSpacing: appearance.paragraphSpacing + 4
+            lineSpacing: layoutMetrics.bodyLineSpacing,
+            paragraphSpacing: layoutMetrics.interParagraphSpacing
         )
         let headingStyle = makeParagraphStyle(
-            lineSpacing: max(4, appearance.lineSpacing * 0.8),
-            paragraphSpacing: appearance.paragraphSpacing + 6
+            lineSpacing: layoutMetrics.headingLineSpacing,
+            paragraphSpacing: layoutMetrics.interParagraphSpacing
         )
 
         let hasImages = chapter.blocks.contains {
@@ -247,7 +265,7 @@ public struct ChapterPaginator: Sendable {
                         CGSize(width: safeWidth, height: targetHeight),
                         nil
                     )
-                    remainingHeight -= suggested.height + CGFloat(appearance.paragraphSpacing)
+                    remainingHeight -= suggested.height + layoutMetrics.interParagraphSpacing
                     if remainingHeight < 36 {
                         flushPage()
                     }
@@ -272,7 +290,7 @@ public struct ChapterPaginator: Sendable {
             case .image(let image):
                 flushPendingText()
 
-                let maxWidth = min(safeWidth, max(CGFloat(image.pixelWidth), 48))
+                let maxWidth = min(safePageWidth, max(CGFloat(image.pixelWidth), 48))
                 let ratio = max(0.05, CGFloat(image.aspectRatio))
                 var displayWidth = maxWidth
                 var displayHeight = displayWidth / ratio
@@ -280,7 +298,7 @@ public struct ChapterPaginator: Sendable {
                     displayHeight = maxImageHeight
                     displayWidth = displayHeight * ratio
                 }
-                let neededHeight = displayHeight + CGFloat(appearance.paragraphSpacing)
+                let neededHeight = displayHeight + layoutMetrics.paragraphSpacing
 
                 if !currentItems.isEmpty && neededHeight > remainingHeight {
                     flushPage()
@@ -415,6 +433,30 @@ public struct ChapterPaginator: Sendable {
     public static func pageIndex(in pages: [ReaderPage], containing anchor: PageAnchor) -> Int {
         guard !pages.isEmpty else { return 0 }
 
+        // Exact image match when the anchor identifies a specific image block.
+        if let imageBlockIndex = anchor.imageBlockIndex {
+            if let exactImage = pages.firstIndex(where: { page in
+                page.items.contains { item in
+                    if case .image(let img) = item {
+                        return img.blockIndex == imageBlockIndex
+                    }
+                    return false
+                }
+            }) {
+                return exactImage
+            }
+            if let nextImage = pages.firstIndex(where: { page in
+                page.items.contains { item in
+                    if case .image(let img) = item {
+                        return img.blockIndex >= imageBlockIndex
+                    }
+                    return false
+                }
+            }) {
+                return nextImage
+            }
+        }
+
         // Exact slice match containing paragraphIndex and charOffset.
         if let exact = pages.firstIndex(where: { page in
             page.slices.contains { slice in
@@ -431,9 +473,28 @@ public struct ChapterPaginator: Sendable {
             return byParagraph
         }
 
-        // Fallback to nearest preceding or first page.
+        // Fallback to first page containing an image anchored at paragraphIndex.
+        if let byImageAnchor = pages.firstIndex(where: { page in
+            page.items.contains { item in
+                if case .image(let img) = item {
+                    return img.anchorParagraphIndex == anchor.paragraphIndex
+                }
+                return false
+            }
+        }) {
+            return byImageAnchor
+        }
+
+        // Fallback to nearest page at or after paragraphIndex (text or image).
         if let nextAfter = pages.firstIndex(where: { page in
-            page.slices.contains { $0.paragraphIndex >= anchor.paragraphIndex }
+            page.items.contains { item in
+                switch item {
+                case .text(let slice):
+                    slice.paragraphIndex >= anchor.paragraphIndex
+                case .image(let img):
+                    img.anchorParagraphIndex >= anchor.paragraphIndex
+                }
+            }
         }) {
             return nextAfter
         }
@@ -484,30 +545,51 @@ public struct ChapterPaginator: Sendable {
         return slices
     }
 
-    private static func makeFont(size: Double, isHeading: Bool, design: ReaderFontDesign) -> CTFont {
-        let baseFont: CTFont
+    private static func makeFont(size: CGFloat, isHeading: Bool, design: ReaderFontDesign) -> CTFont {
+        #if canImport(AppKit)
+        switch design {
+        case .serif:
+            let name = isHeading ? "Georgia-Bold" : "Georgia"
+            if let font = NSFont(name: name, size: size) {
+                return font as CTFont
+            }
+            return NSFont.systemFont(ofSize: size, weight: isHeading ? .semibold : .regular) as CTFont
+        case .sans:
+            return NSFont.systemFont(ofSize: size, weight: isHeading ? .semibold : .regular) as CTFont
+        }
+        #elseif canImport(UIKit)
+        switch design {
+        case .serif:
+            let name = isHeading ? "Georgia-Bold" : "Georgia"
+            if let font = UIFont(name: name, size: size) {
+                return font as CTFont
+            }
+            return UIFont.systemFont(ofSize: size, weight: isHeading ? .semibold : .regular) as CTFont
+        case .sans:
+            return UIFont.systemFont(ofSize: size, weight: isHeading ? .semibold : .regular) as CTFont
+        }
+        #else
         switch design {
         case .serif:
             let name = isHeading ? "Georgia-Bold" : "Georgia"
             let descriptor = CTFontDescriptorCreateWithAttributes(
                 [kCTFontNameAttribute as String: name] as CFDictionary
             )
-            baseFont = CTFontCreateWithFontDescriptor(descriptor, CGFloat(size), nil)
+            return CTFontCreateWithFontDescriptor(descriptor, size, nil)
         case .sans:
-            let system = CTFontCreateUIFontForLanguage(.system, CGFloat(size), nil)
-                ?? CTFontCreateWithName("Helvetica" as CFString, CGFloat(size), nil)
-            if isHeading, let bold = CTFontCreateCopyWithSymbolicTraits(system, CGFloat(size), nil, .traitBold, .traitBold) {
-                baseFont = bold
-            } else {
-                baseFont = system
+            let system = CTFontCreateUIFontForLanguage(.system, size, nil)
+                ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
+            if isHeading, let bold = CTFontCreateCopyWithSymbolicTraits(system, size, nil, .traitBold, .traitBold) {
+                return bold
             }
+            return system
         }
-        return baseFont
+        #endif
     }
 
-    private static func makeParagraphStyle(lineSpacing: Double, paragraphSpacing: Double) -> CTParagraphStyle {
-        let lineSpace = CGFloat(lineSpacing)
-        let paraSpace = CGFloat(paragraphSpacing)
+    private static func makeParagraphStyle(lineSpacing: CGFloat, paragraphSpacing: CGFloat) -> CTParagraphStyle {
+        let lineSpace = lineSpacing
+        let paraSpace = paragraphSpacing
         return withUnsafeBytes(of: lineSpace) { linePtr in
             withUnsafeBytes(of: paraSpace) { paraPtr in
                 let settings = [
