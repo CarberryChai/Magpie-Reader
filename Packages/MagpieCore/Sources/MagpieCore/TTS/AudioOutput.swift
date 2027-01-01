@@ -84,13 +84,10 @@ public final class AVAudioEngineOutput: AudioOutput, @unchecked Sendable {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         let interruptionToken = notificationCenter.addObserver(
-            forName: AVAudioSession.interruptionNotification,
+            forName: AVAudioSession.didBecomeInactiveNotification,
             object: session,
             queue: nil
-        ) { [weak self] notification in
-            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            let type = rawType.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
-            guard type == .began else { return }
+        ) { [weak self] _ in
             self?.enqueue { [weak self] in
                 self?.handleSessionInterruptionOnQueue()
             }
