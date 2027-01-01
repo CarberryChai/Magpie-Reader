@@ -53,7 +53,7 @@ struct ReaderView: View {
     @State private var isTOCPresented = false
     @State private var isAppearancePresented = false
     @State private var isChromeVisible = true
-    @State private var viewportHeight: CGFloat = 600
+    @State private var viewportWidth: CGFloat = 560
     @State private var didInitializePosition = false
 
     @State private var activeSelection: ActivePageSelection?
@@ -79,6 +79,10 @@ struct ReaderView: View {
 
     private var theme: ReaderThemeStyle {
         ReaderThemeStyle.style(for: appearance.themeID)
+    }
+
+    private var effectiveChromeVisible: Bool {
+        isChromeVisible || loadError != nil || chapter?.blocks.isEmpty == true
     }
 
     private var currentPage: ReaderPage? {
@@ -117,14 +121,16 @@ struct ReaderView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: isChromeVisible)
+        .animation(.easeInOut(duration: 0.2), value: effectiveChromeVisible)
         .preferredColorScheme(theme.colorScheme)
-        .navigationTitle(isChromeVisible ? (chapter?.title ?? book?.title ?? String(localized: "Reader")) : "")
+        .navigationTitle(effectiveChromeVisible ? (chapter?.title ?? book?.title ?? String(localized: "Reader")) : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(isChromeVisible ? .visible : .hidden, for: .navigationBar)
+        .toolbar(effectiveChromeVisible ? .visible : .hidden, for: .navigationBar)
+        .statusBarHidden(!effectiveChromeVisible)
+        .persistentSystemOverlays(effectiveChromeVisible ? .automatic : .hidden)
         #else
-        .toolbar(isChromeVisible ? .visible : .hidden, for: .windowToolbar)
+        .toolbar(effectiveChromeVisible ? .visible : .hidden, for: .windowToolbar)
         .background(
             CommandTapMonitor(
                 isKeyboardNavigationEnabled: !isTOCPresented && !isAppearancePresented,
@@ -313,11 +319,12 @@ struct ReaderView: View {
                     pageContentContainer
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .onGeometryChange(for: CGFloat.self) { proxy in
-                            proxy.size.height
-                        } action: { newHeight in
-                            viewportHeight = newHeight
+                            proxy.size.width
+                        } action: { newWidth in
+                            viewportWidth = newWidth
                         }
                 }
+                .coordinateSpace(name: "readerStage")
                 #if os(iOS)
                 .gesture(readerSwipeGesture)
                 #endif
@@ -496,6 +503,11 @@ struct ReaderView: View {
                                 },
                                 onTapActiveSentence: {
                                     handleActiveSentenceTap(slice)
+                                },
+                                onTapUnhandled: { stagePoint in
+                                    #if os(iOS)
+                                    handleUnhandledPageTap(at: stagePoint)
+                                    #endif
                                 }
                             )
                         } else {
@@ -524,42 +536,50 @@ struct ReaderView: View {
     }
 
     #if os(iOS)
+    private static func tapEdgeWidth(for viewportWidth: CGFloat) -> CGFloat {
+        min(max(56, viewportWidth * 0.24), viewportWidth * 0.35)
+    }
+
     private var edgeNavigationOverlay: some View {
         GeometryReader { proxy in
-            let edgeWidth = max(56, proxy.size.width * 0.24)
-            HStack {
+            let edgeWidth = Self.tapEdgeWidth(for: proxy.size.width)
+            HStack(spacing: 0) {
                 Color.clear
                     .frame(width: edgeWidth)
                     .contentShape(Rectangle())
                     .onTapGesture { turnPageBackward() }
 
-                Spacer()
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleChrome() }
 
                 Color.clear
                     .frame(width: edgeWidth)
                     .contentShape(Rectangle())
                     .onTapGesture { turnPageForward() }
             }
-            .padding(.bottom, isChromeVisible ? 108 : 36)
+            .padding(.bottom, isChromeVisible ? 108 : 0)
         }
     }
-    #endif
+
+    private func handleUnhandledPageTap(at stagePoint: CGPoint) {
+        guard activeSelection == nil, flipState == nil, viewportWidth > 0 else { return }
+        let edgeWidth = Self.tapEdgeWidth(for: viewportWidth)
+        if stagePoint.x < edgeWidth {
+            turnPageBackward()
+        } else if stagePoint.x > viewportWidth - edgeWidth {
+            turnPageForward()
+        } else {
+            toggleChrome()
+        }
+    }
 
     private var readerSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 24, coordinateSpace: .local)
             .onEnded { value in
                 let horizontal = value.translation.width
                 let vertical = value.translation.height
-
-                #if os(iOS)
-                // Swipe up from the bottom edge toggles immersive chrome visibility.
-                if value.startLocation.y >= max(0, viewportHeight - 130),
-                   vertical < -32,
-                   abs(vertical) > abs(horizontal) * 1.4 {
-                    toggleChrome()
-                    return
-                }
-                #endif
 
                 guard abs(horizontal) > max(42, abs(vertical) * 1.4) else { return }
                 if horizontal < 0 {
@@ -569,6 +589,7 @@ struct ReaderView: View {
                 }
             }
     }
+    #endif
 
     private func toggleChrome() {
         withAnimation(.easeInOut(duration: 0.2)) {
@@ -1182,8 +1203,10 @@ private struct InteractiveSliceRowView: View {
     let onSelection: (LocalTextSelection, CGRect, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
+    let onTapUnhandled: ((CGPoint) -> Void)?
 
     @State private var frameInSurface: CGRect = .zero
+    @State private var frameInStage: CGRect = .zero
 
     private var activeSentenceLocalRange: Range<Int>? {
         guard isActive, let activeSentenceRange else { return nil }
@@ -1212,13 +1235,23 @@ private struct InteractiveSliceRowView: View {
                 onSelection(localSelection, frameInSurface, dictAction)
             },
             onClearSelection: onClearSelection,
-            onTapActiveSentence: onTapActiveSentence
+            onTapActiveSentence: onTapActiveSentence,
+            onTapUnhandled: onTapUnhandled.map { handler in
+                { localPoint in
+                    handler(CGPoint(x: frameInStage.minX + localPoint.x, y: frameInStage.minY + localPoint.y))
+                }
+            }
         )
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named("readerPageSurface"))
         } action: { newFrame in
             frameInSurface = newFrame
+        }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("readerStage"))
+        } action: { newFrame in
+            frameInStage = newFrame
         }
     }
 }

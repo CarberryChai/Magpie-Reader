@@ -298,6 +298,7 @@ struct SelectableParagraphTextView: NSViewRepresentable {
     let onSelection: (LocalTextSelection, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
+    var onTapUnhandled: ((CGPoint) -> Void)? = nil
 
     final class Coordinator {
         struct ContentKey: Equatable {
@@ -512,6 +513,7 @@ struct SelectableParagraphTextView: UIViewRepresentable {
     let onSelection: (LocalTextSelection, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
     let onTapActiveSentence: () -> Void
+    var onTapUnhandled: ((CGPoint) -> Void)? = nil
 
     final class Coordinator {
         struct ContentKey: Equatable {
@@ -570,6 +572,7 @@ struct SelectableParagraphTextView: UIViewRepresentable {
         uiView.onSelection = onSelection
         uiView.onClearSelection = onClearSelection
         uiView.onTapActiveSentence = onTapActiveSentence
+        uiView.onTapUnhandled = onTapUnhandled
         if preferredWidth > 0 {
             let targetWidth = max(1, preferredWidth - uiView.textContainerInset.left - uiView.textContainerInset.right)
             if abs(uiView.textContainer.size.width - targetWidth) > 0.5
@@ -643,6 +646,7 @@ final class ReaderParagraphUITextView: UITextView {
     var onSelection: ((LocalTextSelection, @escaping () -> Void) -> Void)?
     var onClearSelection: (() -> Void)?
     var onTapActiveSentence: (() -> Void)?
+    var onTapUnhandled: ((CGPoint) -> Void)?
 
     private var anchorWordRange: Range<Int>?
     private var lastEmittedRange: Range<Int>?
@@ -709,12 +713,14 @@ final class ReaderParagraphUITextView: UITextView {
             onClearSelection?()
             return
         }
-        guard let activeSentenceLocalRange,
-              let offset = charOffset(at: gesture.location(in: self)),
-              activeSentenceLocalRange.contains(offset) else {
+        let location = gesture.location(in: self)
+        if let activeSentenceLocalRange,
+           let offset = charOffset(at: location),
+           activeSentenceLocalRange.contains(offset) {
+            onTapActiveSentence?()
             return
         }
-        onTapActiveSentence?()
+        onTapUnhandled?(location)
     }
 
     private func emitSelection(for charRange: Range<Int>) {
