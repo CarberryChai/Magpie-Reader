@@ -50,7 +50,11 @@ struct ReaderPaginationTests {
         // Rapid synchronous mutations should not synchronously flush to disk on every step.
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
 
-        try await Task.sleep(nanoseconds: 120_000_000)
+        // Wait for the debounced save task to fire under parallel test execution.
+        let deadline = Date().addingTimeInterval(2.0)
+        while !FileManager.default.fileExists(atPath: fileURL.path) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         let reloaded = ReaderAppearanceStore(storageDirectory: dir)
         #expect(reloaded.appearance.fontSize == 24)
     }
