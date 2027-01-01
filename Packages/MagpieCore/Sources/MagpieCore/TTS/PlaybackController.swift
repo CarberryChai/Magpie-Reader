@@ -189,6 +189,7 @@ public final class PlaybackController {
         guard state == .playing else { return }
         state = .paused
         await audioOutput.pause()
+        await library.flushPendingSaves()
     }
 
     public func resume() async {
@@ -240,6 +241,7 @@ public final class PlaybackController {
         activeSentenceRange = nil
         activeSentenceText = nil
         activeSentenceIndex = 0
+        await library.flushPendingSaves()
     }
 
     public func skipNextSentence() async {
@@ -593,7 +595,10 @@ public final class PlaybackController {
                         self.activeSentenceText = nil
                         self.activeSentenceIndex = 0
                     } else {
-                        self.finishPlaybackCleanly()
+                        await self.library.flushPendingSaves()
+                        if !Task.isCancelled && self.generation == expectedGeneration {
+                            self.finishPlaybackCleanly()
+                        }
                     }
                 }
             } catch is CancellationError {

@@ -4,11 +4,18 @@ public struct ReadingPosition: Codable, Hashable, Sendable {
     public var chapterIndex: Int
     public var paragraphIndex: Int
     public var charOffset: Int
+    public var imageBlockIndex: Int?
 
-    public init(chapterIndex: Int = 0, paragraphIndex: Int = 0, charOffset: Int = 0) {
+    public init(
+        chapterIndex: Int = 0,
+        paragraphIndex: Int = 0,
+        charOffset: Int = 0,
+        imageBlockIndex: Int? = nil
+    ) {
         self.chapterIndex = max(0, chapterIndex)
         self.paragraphIndex = max(0, paragraphIndex)
         self.charOffset = max(0, charOffset)
+        self.imageBlockIndex = imageBlockIndex.map { max(0, $0) }
     }
 
     public init(from decoder: Decoder) throws {
@@ -16,6 +23,7 @@ public struct ReadingPosition: Codable, Hashable, Sendable {
         self.chapterIndex = max(0, try container.decodeIfPresent(Int.self, forKey: .chapterIndex) ?? 0)
         self.paragraphIndex = max(0, try container.decodeIfPresent(Int.self, forKey: .paragraphIndex) ?? 0)
         self.charOffset = max(0, try container.decodeIfPresent(Int.self, forKey: .charOffset) ?? 0)
+        self.imageBlockIndex = (try container.decodeIfPresent(Int.self, forKey: .imageBlockIndex)).map { max(0, $0) }
     }
 }
 
@@ -139,10 +147,25 @@ public struct BookRecord: Identifiable, Codable, Equatable, Sendable {
             clampedCharOffset = 0
         }
 
+        let clampedImageBlockIndex: Int?
+        if clampedChapter == position.chapterIndex, let rawImageBlockIndex = position.imageBlockIndex {
+            if let chapterBlockCounts, clampedChapter < chapterBlockCounts.count {
+                let blockCount = max(chapterBlockCounts[clampedChapter], 0)
+                clampedImageBlockIndex = blockCount > 0
+                    ? min(max(rawImageBlockIndex, 0), blockCount - 1)
+                    : nil
+            } else {
+                clampedImageBlockIndex = max(rawImageBlockIndex, 0)
+            }
+        } else {
+            clampedImageBlockIndex = nil
+        }
+
         return ReadingPosition(
             chapterIndex: clampedChapter,
             paragraphIndex: clampedParagraph,
-            charOffset: clampedCharOffset
+            charOffset: clampedCharOffset,
+            imageBlockIndex: clampedImageBlockIndex
         )
     }
 

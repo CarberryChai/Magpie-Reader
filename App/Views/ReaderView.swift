@@ -209,12 +209,15 @@ struct ReaderView: View {
                 library.markOpened(bookID: bookID)
             }
             let initialAnchor: PageAnchor? = book.flatMap { record in
-                if record.position.paragraphIndex == 0 && record.position.charOffset == 0 {
+                if record.position.paragraphIndex == 0
+                    && record.position.charOffset == 0
+                    && record.position.imageBlockIndex == nil {
                     return nil
                 }
                 return PageAnchor(
                     paragraphIndex: record.position.paragraphIndex,
-                    charOffset: record.position.charOffset
+                    charOffset: record.position.charOffset,
+                    imageBlockIndex: record.position.imageBlockIndex
                 )
             }
             scheduleChapterLoad(chapterIndex: currentChapterIndex, initialAnchor: initialAnchor)
@@ -227,6 +230,9 @@ struct ReaderView: View {
             pendingRepaginateAnchor = nil
             isLoadingCrossChapter = false
             appearanceStore.flushPendingSave()
+            Task {
+                await library.flushPendingSaves()
+            }
         }
         .onChange(of: appearance) { oldValue, newValue in
             let layoutChanged = oldValue.fontSize != newValue.fontSize
@@ -253,7 +259,8 @@ struct ReaderView: View {
             return ReadingPosition(
                 chapterIndex: currentChapterIndex,
                 paragraphIndex: anchor.paragraphIndex,
-                charOffset: anchor.charOffset
+                charOffset: anchor.charOffset,
+                imageBlockIndex: anchor.imageBlockIndex
             )
         }
         return ReadingPosition(chapterIndex: currentChapterIndex, paragraphIndex: 0)
@@ -742,7 +749,8 @@ struct ReaderView: View {
                     ReadingPosition(
                         chapterIndex: currentChapterIndex,
                         paragraphIndex: anchor.paragraphIndex,
-                        charOffset: anchor.charOffset
+                        charOffset: anchor.charOffset,
+                        imageBlockIndex: anchor.imageBlockIndex
                     ),
                     for: bookID
                 )
@@ -832,7 +840,8 @@ struct ReaderView: View {
                                 ReadingPosition(
                                     chapterIndex: candidateIndex,
                                     paragraphIndex: anchor.paragraphIndex,
-                                    charOffset: anchor.charOffset
+                                    charOffset: anchor.charOffset,
+                                    imageBlockIndex: anchor.imageBlockIndex
                                 ),
                                 for: bookID
                             )

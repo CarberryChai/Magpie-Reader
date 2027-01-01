@@ -377,4 +377,68 @@ struct PlaybackControllerTests {
         #expect(afterResume.contains("wei"))
         #expect(!afterResume.contains("lin"))
     }
+
+    @Test func flushesDebouncedLibrarySavesOnPauseAndStop() async throws {
+        final class HoldingAudioOutput: AudioOutput {
+            func play(chunk: AudioChunk, rate: Float) async throws {
+                try await Task.sleep(for: .seconds(30))
+            }
+            func pause() async {}
+            func resume() async throws {}
+            func stop() async {}
+            func setRate(_ rate: Float) async {}
+        }
+
+        let dir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-playback-flush")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sourceEPUB = try TestEPUBFactory.makeSampleEPUB3(in: dir)
+        let storageDir = dir.appendingPathComponent("Lib", isDirectory: true)
+        let library = LibraryStore(
+            storageDirectory: storageDir,
+            positionSaveDebounceInterval: .seconds(60)
+        )
+        let book = try await library.importBook(from: sourceEPUB)
+        let models = ModelRegistryStore(
+            storageDirectory: dir.appendingPathComponent("ModelsRoot", isDirectory: true),
+            tokenStore: InMemoryTokenStore()
+        )
+        let controller = PlaybackController(
+            library: library,
+            models: models,
+            audioOutput: HoldingAudioOutput(),
+            synthesizerFactory: { _ in MockTTSSynthesizer() }
+        )
+
+        let targetPausePos = ReadingPosition(chapterIndex: 0, paragraphIndex: 1)
+        await controller.play(bookID: book.id, from: targetPausePos)
+        for _ in 0..<200 {
+            if library.book(for: book.id)?.position == targetPausePos { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(library.book(for: book.id)?.position == targetPausePos)
+
+        // Before pause, 60s debounce has not written the new position to disk yet.
+        let beforePause = LibraryStore(storageDirectory: storageDir)
+        #expect(beforePause.books[0].position == ReadingPosition(chapterIndex: 0, paragraphIndex: 0))
+
+        await controller.pause()
+        let afterPause = LibraryStore(storageDirectory: storageDir)
+        #expect(afterPause.books[0].position == targetPausePos)
+
+        let targetStopPos = ReadingPosition(chapterIndex: 1, paragraphIndex: 0)
+        await controller.play(bookID: book.id, from: targetStopPos)
+        for _ in 0..<200 {
+            if library.book(for: book.id)?.position == targetStopPos { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(library.book(for: book.id)?.position == targetStopPos)
+
+        let beforeStop = LibraryStore(storageDirectory: storageDir)
+        #expect(beforeStop.books[0].position == targetPausePos)
+
+        await controller.stop()
+        let afterStop = LibraryStore(storageDirectory: storageDir)
+        #expect(afterStop.books[0].position == targetStopPos)
+    }
 }

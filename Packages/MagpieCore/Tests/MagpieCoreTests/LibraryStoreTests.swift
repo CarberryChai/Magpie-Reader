@@ -424,6 +424,73 @@ struct LibraryStoreTests {
         #expect(store.imageCacheBytes == 0)
     }
 
+    @Test func persistsAndRestoresImageBlockIndexAcrossRelaunchAndDecodesLegacyJSON() async throws {
+        // Legacy JSON lacking imageBlockIndex decodes cleanly with nil.
+        let legacyJSON = Data(#"{"chapterIndex": 1, "paragraphIndex": 2, "charOffset": 14}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(ReadingPosition.self, from: legacyJSON)
+        #expect(decodedLegacy == ReadingPosition(chapterIndex: 1, paragraphIndex: 2, charOffset: 14, imageBlockIndex: nil))
+
+        // Negative imageBlockIndex clamps to 0 on decode, and positive values round-trip cleanly.
+        let negativeImageJSON = Data(#"{"chapterIndex": 0, "paragraphIndex": 0, "charOffset": 0, "imageBlockIndex": -3}"#.utf8)
+        let decodedNegative = try JSONDecoder().decode(ReadingPosition.self, from: negativeImageJSON)
+        #expect(decodedNegative.imageBlockIndex == 0)
+
+        let original = ReadingPosition(chapterIndex: 0, paragraphIndex: 0, charOffset: 0, imageBlockIndex: 2)
+        let roundTripped = try JSONDecoder().decode(ReadingPosition.self, from: try JSONEncoder().encode(original))
+        #expect(roundTripped == original)
+
+        // Persist mid-chapter image-only page across LibraryStore relaunch and restore exact page via PageAnchor.
+        let rootDir = try TestEPUBFactory.makeTempDirectory(prefix: "magpie-img-pos")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let epubURL = try Self.makeMultiImageEPUB(in: rootDir, imageDimension: 240, imageCount: 3)
+        let storageDir = rootDir.appendingPathComponent("Storage", isDirectory: true)
+        let store = LibraryStore(storageDirectory: storageDir)
+        let book = try await store.importBook(from: epubURL)
+        let chapter = try await store.loadChapter(bookID: book.id, chapterIndex: 0)
+
+        let pages = ChapterPaginator.paginate(
+            chapter: chapter,
+            pageSize: CGSize(width: 300, height: 260),
+            appearance: ReaderAppearance()
+        )
+        #expect(pages.count >= 3)
+        let targetAnchor = try #require(pages[1].anchor)
+        #expect(targetAnchor.imageBlockIndex == 1)
+
+        store.updatePosition(
+            ReadingPosition(
+                chapterIndex: 0,
+                paragraphIndex: targetAnchor.paragraphIndex,
+                charOffset: targetAnchor.charOffset,
+                imageBlockIndex: targetAnchor.imageBlockIndex
+            ),
+            for: book.id
+        )
+        await store.flushPendingSaves()
+
+        let reloaded = LibraryStore(storageDirectory: storageDir)
+        let restoredPosition = try #require(reloaded.book(for: book.id)?.position)
+        #expect(restoredPosition.imageBlockIndex == 1)
+
+        let restoredAnchor = PageAnchor(
+            paragraphIndex: restoredPosition.paragraphIndex,
+            charOffset: restoredPosition.charOffset,
+            imageBlockIndex: restoredPosition.imageBlockIndex
+        )
+        #expect(ChapterPaginator.pageIndex(in: pages, containing: restoredAnchor) == 1)
+
+        // Out-of-bounds imageBlockIndex clamps to last block in chapter, and drops when chapter is clamped.
+        let clampedSameChapter = book.clampedPosition(
+            ReadingPosition(chapterIndex: 0, paragraphIndex: 0, charOffset: 0, imageBlockIndex: 99)
+        )
+        #expect(clampedSameChapter.imageBlockIndex == 2)
+        let clampedOtherChapter = book.clampedPosition(
+            ReadingPosition(chapterIndex: 9, paragraphIndex: 0, charOffset: 0, imageBlockIndex: 1)
+        )
+        #expect(clampedOtherChapter.imageBlockIndex == nil)
+    }
+
     // MARK: - Helpers
 
     private static func makeTrulyEmptyOpeningChapterEPUB(in directory: URL) throws -> URL {
