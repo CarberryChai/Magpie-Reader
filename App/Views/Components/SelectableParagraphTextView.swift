@@ -35,13 +35,12 @@ private enum ParagraphTextStyling {
         activeSentenceLocalRange: Range<Int>?,
         selectedLocalRange: Range<Int>?
     ) -> NSAttributedString {
-        let size = CGFloat(slice.isHeading ? appearance.headingFontSize : appearance.fontSize)
-        let font = makeFont(size: size, isHeading: slice.isHeading, design: appearance.fontDesign)
+        let metrics = ReaderTextLayoutMetrics(appearance: appearance)
+        let size = metrics.fontSize(isHeading: slice.isHeading)
+        let font = makeFont(size: size, isHeading: slice.isHeading, design: metrics.fontDesign)
 
         let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineSpacing = CGFloat(
-            slice.isHeading ? max(4, appearance.lineSpacing * 0.8) : appearance.lineSpacing
-        )
+        paragraphStyle.lineSpacing = metrics.lineSpacing(isHeading: slice.isHeading)
         paragraphStyle.lineBreakMode = .byWordWrapping
 
         let fullText = slice.text
@@ -211,6 +210,7 @@ private enum StaticParagraphRenderCache {
     static let cache: NSCache<NSString, RenderedSliceBox> = {
         let cache = NSCache<NSString, RenderedSliceBox>()
         cache.countLimit = 64
+        cache.totalCostLimit = 32 * 1024 * 1024
         return cache
     }()
 
@@ -232,6 +232,7 @@ private enum StaticParagraphRenderCache {
             return (cached.image, cached.size)
         }
 
+        let metrics = ReaderTextLayoutMetrics(appearance: appearance)
         let attributed = ParagraphTextStyling.attributedString(
             slice: slice,
             appearance: appearance,
@@ -242,13 +243,14 @@ private enum StaticParagraphRenderCache {
         guard let result = ParagraphTextStyling.renderImage(
             for: attributed,
             width: safeWidth,
-            horizontalInset: 4,
-            verticalInset: 2,
+            horizontalInset: metrics.textContainerHorizontalInset,
+            verticalInset: metrics.textContainerVerticalInset,
             scale: safeScale
         ) else {
             return nil
         }
-        cache.setObject(RenderedSliceBox(image: result.image, size: result.size), forKey: key)
+        let byteCost = max(1, result.image.bytesPerRow * result.image.height)
+        cache.setObject(RenderedSliceBox(image: result.image, size: result.size), forKey: key, cost: byteCost)
         return result
     }
 }
@@ -291,6 +293,7 @@ struct SelectableParagraphTextView: NSViewRepresentable {
     let activeSentenceLocalRange: Range<Int>?
     let selectedLocalRange: Range<Int>?
     let isSelectionOwner: Bool
+    let hasActiveSelection: Bool
     let preferredWidth: CGFloat
     let onSelection: (LocalTextSelection, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
@@ -320,12 +323,16 @@ struct SelectableParagraphTextView: NSViewRepresentable {
         textView.isRichText = false
         textView.isVerticallyResizable = false
         textView.isHorizontallyResizable = false
-        textView.textContainerInset = NSSize(width: 4, height: 2)
+        let metrics = ReaderTextLayoutMetrics(appearance: appearance)
+        textView.textContainerInset = NSSize(
+            width: metrics.textContainerHorizontalInset,
+            height: metrics.textContainerVerticalInset
+        )
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.heightTracksTextView = false
         if preferredWidth > 0 {
-            let targetWidth = max(1, preferredWidth - textView.textContainerInset.width * 2)
+            let targetWidth = metrics.effectiveTextWidth(forPageWidth: preferredWidth)
             textView.textContainer?.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
         }
         textView.isAutomaticLinkDetectionEnabled = false
@@ -446,6 +453,13 @@ final class ReaderParagraphNSTextView: NSTextView {
         }
     }
 
+    override func keyDown(with event: NSEvent) {
+        super.keyDown(with: event)
+        if selectedRange().length == 0 {
+            onClearSelection?()
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         let downPoint = convert(event.locationInWindow, from: nil)
         super.mouseDown(with: event)
@@ -493,6 +507,7 @@ struct SelectableParagraphTextView: UIViewRepresentable {
     let activeSentenceLocalRange: Range<Int>?
     let selectedLocalRange: Range<Int>?
     let isSelectionOwner: Bool
+    let hasActiveSelection: Bool
     let preferredWidth: CGFloat
     let onSelection: (LocalTextSelection, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
@@ -516,6 +531,7 @@ struct SelectableParagraphTextView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> ReaderParagraphUITextView {
+        let metrics = ReaderTextLayoutMetrics(appearance: appearance)
         let storage = NSTextStorage()
         let layoutManager = NSLayoutManager()
         let textContainer = NSTextContainer(size: .zero)
@@ -523,7 +539,10 @@ struct SelectableParagraphTextView: UIViewRepresentable {
         textContainer.widthTracksTextView = true
         textContainer.heightTracksTextView = false
         if preferredWidth > 0 {
-            textContainer.size = CGSize(width: max(1, preferredWidth - 8), height: .greatestFiniteMagnitude)
+            textContainer.size = CGSize(
+                width: metrics.effectiveTextWidth(forPageWidth: preferredWidth),
+                height: .greatestFiniteMagnitude
+            )
         }
         layoutManager.addTextContainer(textContainer)
         storage.addLayoutManager(layoutManager)
@@ -533,7 +552,12 @@ struct SelectableParagraphTextView: UIViewRepresentable {
         textView.isSelectable = false
         textView.isScrollEnabled = false
         textView.backgroundColor = .clear
-        textView.textContainerInset = UIEdgeInsets(top: 2, left: 4, bottom: 2, right: 4)
+        textView.textContainerInset = UIEdgeInsets(
+            top: metrics.textContainerVerticalInset,
+            left: metrics.textContainerHorizontalInset,
+            bottom: metrics.textContainerVerticalInset,
+            right: metrics.textContainerHorizontalInset
+        )
         textView.installGestures()
         return textView
     }
@@ -542,7 +566,7 @@ struct SelectableParagraphTextView: UIViewRepresentable {
         let effectiveSelection = isSelectionOwner ? selectedLocalRange : nil
         uiView.currentText = slice.text
         uiView.activeSentenceLocalRange = activeSentenceLocalRange
-        uiView.hasActiveSelection = effectiveSelection != nil
+        uiView.hasActiveSelection = hasActiveSelection
         uiView.onSelection = onSelection
         uiView.onClearSelection = onClearSelection
         uiView.onTapActiveSentence = onTapActiveSentence

@@ -43,6 +43,11 @@ struct ReaderView: View {
     @State private var flipState: FlipTransitionState?
     @State private var flipProgress: Double = 0
     @State private var isAnimatingFlip = false
+    @State private var isLoadingCrossChapter = false
+    @State private var chapterLoadGeneration: UInt64 = 0
+    @State private var chapterLoadTask: Task<Void, Never>?
+    @State private var repaginateTask: Task<Void, Never>?
+    @State private var pendingRepaginateAnchor: PageAnchor?
 
     @State private var loadError: String?
     @State private var isTOCPresented = false
@@ -56,7 +61,6 @@ struct ReaderView: View {
     #if os(iOS)
     @State private var iosDictionaryTerm: IdentifiableLookupTerm?
     #endif
-    @State private var activeResultPanel: TextSelectionResultPanel?
 
     private let selectionChunker = SentenceChunker()
     private let selectionActions = TextSelectionActionRegistry.defaultActions()
@@ -67,6 +71,10 @@ struct ReaderView: View {
 
     private var appearance: ReaderAppearance {
         appearanceStore.appearance
+    }
+
+    private var layoutMetrics: ReaderTextLayoutMetrics {
+        ReaderTextLayoutMetrics(appearance: appearance)
     }
 
     private var theme: ReaderThemeStyle {
@@ -96,11 +104,12 @@ struct ReaderView: View {
             readerStage
 
             if let book, isChromeVisible {
+                let resolvedModel = models.resolvedActiveModel().0
                 ReaderPlaybackBar(
                     bookID: bookID,
                     fallbackPosition: currentReadingPosition,
-                    activeModelName: models.resolvedActiveModel().0.localizedName,
-                    runtime: models.resolvedActiveModel().0.runtime,
+                    activeModelName: resolvedModel.localizedName,
+                    runtime: resolvedModel.runtime,
                     bookLanguage: detectedBookLanguage,
                     bookProgress: book.progress,
                     theme: theme
@@ -199,11 +208,34 @@ struct ReaderView: View {
                 currentChapterIndex = min(max(book.position.chapterIndex, 0), max(book.totalChapters - 1, 0))
                 library.markOpened(bookID: bookID)
             }
-            await loadCurrentChapter(initialAnchor: book.map { PageAnchor(paragraphIndex: $0.position.paragraphIndex, charOffset: $0.position.charOffset) })
+            let initialAnchor: PageAnchor? = book.flatMap { record in
+                if record.position.paragraphIndex == 0 && record.position.charOffset == 0 {
+                    return nil
+                }
+                return PageAnchor(
+                    paragraphIndex: record.position.paragraphIndex,
+                    charOffset: record.position.charOffset
+                )
+            }
+            scheduleChapterLoad(chapterIndex: currentChapterIndex, initialAnchor: initialAnchor)
         }
-        .onChange(of: appearance) { _, _ in
+        .onDisappear {
+            chapterLoadTask?.cancel()
+            chapterLoadTask = nil
+            repaginateTask?.cancel()
+            repaginateTask = nil
+            pendingRepaginateAnchor = nil
+            isLoadingCrossChapter = false
+            appearanceStore.flushPendingSave()
+        }
+        .onChange(of: appearance) { oldValue, newValue in
+            let layoutChanged = oldValue.fontSize != newValue.fontSize
+                || oldValue.lineHeightMultiple != newValue.lineHeightMultiple
+                || oldValue.fontDesign != newValue.fontDesign
+                || oldValue.measure != newValue.measure
+            guard layoutChanged else { return }
             clearSelection()
-            repaginate(preserving: currentPage?.anchor)
+            scheduleDebouncedRepaginate()
         }
         .onChange(of: playback.activePosition) { _, newPos in
             guard playback.activeBookID == bookID, let newPos else { return }
@@ -261,26 +293,27 @@ struct ReaderView: View {
                 .padding(.bottom, 88)
             } else {
                 ZStack {
+                    #if os(iOS)
+                    // Place left/right screen-edge tap zones behind page content so
+                    // text near the left/right edges stays selectable while margin
+                    // and empty-area taps still turn pages.
+                    if activeSelection == nil && flipState == nil {
+                        edgeNavigationOverlay
+                    }
+                    #endif
+
                     // Measure the exact inner reading area for CoreText pagination.
                     pageContentContainer
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        #if os(iOS)
-                        .gesture(readerSwipeGesture)
-                        #endif
                         .onGeometryChange(for: CGFloat.self) { proxy in
                             proxy.size.height
                         } action: { newHeight in
                             viewportHeight = newHeight
                         }
-
-                    #if os(iOS)
-                    // Left/right screen-edge tap zones for iOS page turning.
-                    if activeSelection == nil {
-                        edgeNavigationOverlay
-                    }
-                    #endif
                 }
+                #if os(iOS)
+                .gesture(readerSwipeGesture)
+                #endif
             }
         } else {
             ProgressView("Loading chapter…")
@@ -407,13 +440,14 @@ struct ReaderView: View {
         return ZStack(alignment: .leading) {
             PaperBackgroundView(theme: theme)
                 .contentShape(Rectangle())
+                .allowsHitTesting(interactive && activeSelection != nil)
                 .onTapGesture {
                     if interactive && activeSelection != nil {
                         clearSelection()
                     }
                 }
 
-            VStack(alignment: .leading, spacing: CGFloat(appearance.paragraphSpacing)) {
+            VStack(alignment: .leading, spacing: layoutMetrics.paragraphSpacing) {
                 if isImageOnlyPage {
                     Spacer(minLength: 0)
                 }
@@ -438,6 +472,7 @@ struct ReaderView: View {
                                     ? activeSelection?.context.sliceCharRange
                                     : nil,
                                 isSelectionOwner: activeSelection?.sliceID == slice.id,
+                                hasActiveSelection: activeSelection != nil,
                                 preferredWidth: effectiveSurfaceWidth,
                                 onSelection: { localSelection, frameInSurface, dictAction in
                                     handleTextSelection(
@@ -534,18 +569,10 @@ struct ReaderView: View {
         }
     }
 
-    private var canTurnBackward: Bool {
-        currentPageIndex > 0 || currentChapterIndex > 0
-    }
-
-    private var canTurnForward: Bool {
-        currentPageIndex + 1 < pages.count || currentChapterIndex + 1 < (book?.totalChapters ?? 0)
-    }
-
     // MARK: - Page turning & animation
 
     private func turnPageForward() {
-        guard !isAnimatingFlip else { return }
+        guard !isAnimatingFlip, !isLoadingCrossChapter else { return }
         guard let fromPage = currentPage else {
             moveChapter(by: 1, startAtEnd: false)
             return
@@ -562,17 +589,16 @@ struct ReaderView: View {
                     targetPageIndex: nextIndex
                 ),
                 targetChapter: chapter,
-                targetPages: pages
+                targetPages: pages,
+                generation: chapterLoadGeneration
             )
         } else if currentChapterIndex + 1 < (book?.totalChapters ?? 0) {
-            Task {
-                await turnAcrossChapter(from: currentChapterIndex, direction: .forward, fromPage: fromPage)
-            }
+            startTurnAcrossChapter(from: currentChapterIndex, direction: .forward, fromPage: fromPage)
         }
     }
 
     private func turnPageBackward() {
-        guard !isAnimatingFlip else { return }
+        guard !isAnimatingFlip, !isLoadingCrossChapter else { return }
         guard let fromPage = currentPage else {
             moveChapter(by: -1, startAtEnd: true)
             return
@@ -589,35 +615,69 @@ struct ReaderView: View {
                     targetPageIndex: prevIndex
                 ),
                 targetChapter: chapter,
-                targetPages: pages
+                targetPages: pages,
+                generation: chapterLoadGeneration
             )
         } else if currentChapterIndex > 0 {
-            Task {
-                await turnAcrossChapter(from: currentChapterIndex, direction: .backward, fromPage: fromPage)
-            }
+            startTurnAcrossChapter(from: currentChapterIndex, direction: .backward, fromPage: fromPage)
+        }
+    }
+
+    private func startTurnAcrossChapter(
+        from startChapterIndex: Int,
+        direction: PageTurnDirection,
+        fromPage: ReaderPage
+    ) {
+        chapterLoadTask?.cancel()
+        repaginateTask?.cancel()
+        repaginateTask = nil
+        pendingRepaginateAnchor = nil
+        chapterLoadGeneration &+= 1
+        let generation = chapterLoadGeneration
+        isLoadingCrossChapter = true
+
+        chapterLoadTask = Task {
+            await turnAcrossChapter(
+                from: startChapterIndex,
+                direction: direction,
+                fromPage: fromPage,
+                generation: generation
+            )
         }
     }
 
     private func turnAcrossChapter(
         from startChapterIndex: Int,
         direction: PageTurnDirection,
-        fromPage: ReaderPage
+        fromPage: ReaderPage,
+        generation: UInt64
     ) async {
+        defer {
+            if chapterLoadGeneration == generation {
+                isLoadingCrossChapter = false
+                chapterLoadTask = nil
+            }
+        }
         guard let book else { return }
         let step = direction == .forward ? 1 : -1
         var cursor = startChapterIndex + step
 
         while cursor >= 0 && cursor < book.totalChapters {
+            guard !Task.isCancelled, chapterLoadGeneration == generation else { return }
             let targetChapterIndex = cursor
             cursor += step
-            guard let nextChapter = try? await library.loadChapter(bookID: bookID, chapterIndex: targetChapterIndex),
-                  !nextChapter.blocks.isEmpty else {
+            guard let nextChapter = try? await library.loadChapter(bookID: bookID, chapterIndex: targetChapterIndex) else {
+                continue
+            }
+            guard !Task.isCancelled, chapterLoadGeneration == generation else { return }
+            guard !nextChapter.blocks.isEmpty else {
                 continue
             }
             let nextPages = ChapterPaginator.paginate(
                 chapter: nextChapter,
                 pageSize: textAreaSize,
-                appearance: appearance
+                appearance: appearance,
+                metrics: layoutMetrics
             )
             guard !nextPages.isEmpty else {
                 continue
@@ -642,7 +702,7 @@ struct ReaderView: View {
                     targetPageIndex: targetPageIndex
                 )
 
-            animateFlip(transition, targetChapter: nextChapter, targetPages: nextPages)
+            animateFlip(transition, targetChapter: nextChapter, targetPages: nextPages, generation: generation)
             return
         }
     }
@@ -650,7 +710,8 @@ struct ReaderView: View {
     private func animateFlip(
         _ transition: FlipTransitionState,
         targetChapter: ChapterContent?,
-        targetPages: [ReaderPage]
+        targetPages: [ReaderPage],
+        generation: UInt64
     ) {
         clearSelection()
         isAnimatingFlip = true
@@ -660,6 +721,12 @@ struct ReaderView: View {
         withAnimation(.easeInOut(duration: 0.34)) {
             flipProgress = 1.0
         } completion: {
+            guard chapterLoadGeneration == generation else {
+                flipState = nil
+                flipProgress = 0
+                isAnimatingFlip = false
+                return
+            }
             if let targetChapter {
                 chapter = targetChapter
             }
@@ -685,26 +752,69 @@ struct ReaderView: View {
 
     // MARK: - Loading & Reflow
 
-    private func loadCurrentChapter(
+    private func scheduleChapterLoad(
+        chapterIndex: Int,
+        initialAnchor: PageAnchor? = nil,
+        startAtEnd: Bool = false,
+        searchDirection: Int = 1
+    ) {
+        chapterLoadTask?.cancel()
+        repaginateTask?.cancel()
+        repaginateTask = nil
+        pendingRepaginateAnchor = nil
+
+        chapterLoadGeneration &+= 1
+        let generation = chapterLoadGeneration
+        currentChapterIndex = chapterIndex
+        isLoadingCrossChapter = false
+        if flipState != nil || isAnimatingFlip {
+            flipState = nil
+            flipProgress = 0
+            isAnimatingFlip = false
+        }
+
+        chapterLoadTask = Task {
+            await performChapterLoad(
+                chapterIndex: chapterIndex,
+                generation: generation,
+                initialAnchor: initialAnchor,
+                startAtEnd: startAtEnd,
+                searchDirection: searchDirection
+            )
+        }
+    }
+
+    private func performChapterLoad(
+        chapterIndex: Int,
+        generation: UInt64,
         initialAnchor: PageAnchor? = nil,
         startAtEnd: Bool = false,
         searchDirection: Int = 1
     ) async {
+        defer {
+            if chapterLoadGeneration == generation {
+                chapterLoadTask = nil
+            }
+        }
         clearSelection()
         loadError = nil
         do {
-            let loaded = try await library.loadChapter(bookID: bookID, chapterIndex: currentChapterIndex)
+            let loaded = try await library.loadChapter(bookID: bookID, chapterIndex: chapterIndex)
+            guard !Task.isCancelled, chapterLoadGeneration == generation else { return }
+
             if loaded.blocks.isEmpty, let book {
-                let forward = currentChapterIndex + 1 < book.totalChapters
-                    ? Array((currentChapterIndex + 1)..<book.totalChapters)
+                let forward = chapterIndex + 1 < book.totalChapters
+                    ? Array((chapterIndex + 1)..<book.totalChapters)
                     : []
-                let backward = currentChapterIndex > 0
-                    ? Array((0..<currentChapterIndex).reversed())
+                let backward = chapterIndex > 0
+                    ? Array((0..<chapterIndex).reversed())
                     : []
                 let candidates = searchDirection >= 0 ? (forward + backward) : (backward + forward)
 
                 for candidateIndex in candidates {
+                    guard !Task.isCancelled, chapterLoadGeneration == generation else { return }
                     let candidate = try await library.loadChapter(bookID: bookID, chapterIndex: candidateIndex)
+                    guard !Task.isCancelled, chapterLoadGeneration == generation else { return }
                     if !candidate.blocks.isEmpty {
                         chapter = candidate
                         currentChapterIndex = candidateIndex
@@ -712,7 +822,8 @@ struct ReaderView: View {
                         let newPages = ChapterPaginator.paginate(
                             chapter: candidate,
                             pageSize: textAreaSize,
-                            appearance: appearance
+                            appearance: appearance,
+                            metrics: layoutMetrics
                         )
                         pages = newPages
                         currentPageIndex = startAtEnd ? max(0, newPages.count - 1) : 0
@@ -741,7 +852,8 @@ struct ReaderView: View {
             let newPages = ChapterPaginator.paginate(
                 chapter: loaded,
                 pageSize: textAreaSize,
-                appearance: appearance
+                appearance: appearance,
+                metrics: layoutMetrics
             )
             pages = newPages
             if startAtEnd {
@@ -752,6 +864,9 @@ struct ReaderView: View {
                 currentPageIndex = 0
             }
         } catch {
+            guard !(error is CancellationError), !Task.isCancelled, chapterLoadGeneration == generation else {
+                return
+            }
             loadError = error.localizedDescription
         }
     }
@@ -771,6 +886,25 @@ struct ReaderView: View {
         }
     }
 
+    private func scheduleDebouncedRepaginate() {
+        if pendingRepaginateAnchor == nil {
+            pendingRepaginateAnchor = currentPage?.anchor
+        }
+        repaginateTask?.cancel()
+        let anchor = pendingRepaginateAnchor
+        repaginateTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: 120_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            repaginateTask = nil
+            pendingRepaginateAnchor = nil
+            repaginate(preserving: anchor)
+        }
+    }
+
     private func repaginate(preserving anchor: PageAnchor?) {
         guard let chapter, !chapter.blocks.isEmpty else {
             pages = []
@@ -780,7 +914,8 @@ struct ReaderView: View {
         let newPages = ChapterPaginator.paginate(
             chapter: chapter,
             pageSize: textAreaSize,
-            appearance: appearance
+            appearance: appearance,
+            metrics: layoutMetrics
         )
         pages = newPages
         if let anchor {
@@ -795,15 +930,12 @@ struct ReaderView: View {
         let anchor = PageAnchor(paragraphIndex: position.paragraphIndex, charOffset: charOffset)
 
         if position.chapterIndex != currentChapterIndex {
-            currentChapterIndex = position.chapterIndex
-            Task {
-                await loadCurrentChapter(initialAnchor: anchor)
-            }
+            scheduleChapterLoad(chapterIndex: position.chapterIndex, initialAnchor: anchor)
             return
         }
 
         let targetPage = ChapterPaginator.pageIndex(in: pages, containing: anchor)
-        if targetPage != currentPageIndex && !isAnimatingFlip, let fromPage = currentPage {
+        if targetPage != currentPageIndex && !isAnimatingFlip && !isLoadingCrossChapter, let fromPage = currentPage {
             let direction: PageTurnDirection = targetPage > currentPageIndex ? .forward : .backward
             let toPage = pages[targetPage]
             animateFlip(
@@ -815,7 +947,8 @@ struct ReaderView: View {
                     targetPageIndex: targetPage
                 ),
                 targetChapter: chapter,
-                targetPages: pages
+                targetPages: pages,
+                generation: chapterLoadGeneration
             )
         }
     }
@@ -825,11 +958,12 @@ struct ReaderView: View {
         let target = min(max(currentChapterIndex + delta, 0), book.totalChapters - 1)
         guard target != currentChapterIndex else { return }
         clearSelection()
-        currentChapterIndex = target
         library.updatePosition(ReadingPosition(chapterIndex: target, paragraphIndex: 0), for: bookID)
-        Task {
-            await loadCurrentChapter(startAtEnd: startAtEnd, searchDirection: delta >= 0 ? 1 : -1)
-        }
+        scheduleChapterLoad(
+            chapterIndex: target,
+            startAtEnd: startAtEnd,
+            searchDirection: delta >= 0 ? 1 : -1
+        )
     }
 
     private func handleActiveSentenceTap(_ slice: PageParagraphSlice) {
@@ -954,9 +1088,6 @@ struct ReaderView: View {
             },
             dismissSelection: {
                 clearSelection()
-            },
-            presentResultPanel: { panel in
-                activeResultPanel = panel
             }
         )
     }
@@ -965,15 +1096,12 @@ struct ReaderView: View {
         NavigationStack {
             List(book?.toc ?? []) { entry in
                 Button {
-                    currentChapterIndex = entry.chapterIndex
                     library.updatePosition(
                         ReadingPosition(chapterIndex: entry.chapterIndex, paragraphIndex: 0),
                         for: bookID
                     )
                     isTOCPresented = false
-                    Task {
-                        await loadCurrentChapter()
-                    }
+                    scheduleChapterLoad(chapterIndex: entry.chapterIndex)
                 } label: {
                     HStack {
                         Text(entry.title)
@@ -999,12 +1127,19 @@ private struct ChapterImageSliceView: View {
     @Environment(LibraryStore.self) private var library
     @State private var loadedImage: CGImage?
 
+    private var accessibleLabel: Text {
+        if let altText = slice.altText?.trimmingCharacters(in: .whitespacesAndNewlines), !altText.isEmpty {
+            return Text(altText)
+        }
+        return Text("Illustration")
+    }
+
     var body: some View {
         let displayImage = loadedImage ?? library.cachedChapterImage(bookID: bookID, archivePath: slice.archivePath)
 
         Group {
             if let image = displayImage {
-                Image(decorative: image, scale: 1.0)
+                Image(image, scale: 1.0, label: accessibleLabel)
                     .resizable()
                     .scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
@@ -1014,7 +1149,6 @@ private struct ChapterImageSliceView: View {
         }
         .frame(width: slice.displayWidth, height: slice.displayHeight)
         .frame(maxWidth: .infinity, alignment: .center)
-        .accessibilityLabel(slice.altText ?? String(localized: "Illustration"))
         .task(id: "\(bookID.uuidString):\(slice.archivePath)") {
             guard loadedImage == nil else { return }
             if let cached = library.cachedChapterImage(bookID: bookID, archivePath: slice.archivePath) {
@@ -1034,6 +1168,7 @@ private struct InteractiveSliceRowView: View {
     let activeSentenceRange: Range<Int>?
     let selectedLocalRange: Range<Int>?
     let isSelectionOwner: Bool
+    let hasActiveSelection: Bool
     let preferredWidth: CGFloat
     let onSelection: (LocalTextSelection, CGRect, @escaping () -> Void) -> Void
     let onClearSelection: () -> Void
@@ -1062,6 +1197,7 @@ private struct InteractiveSliceRowView: View {
             activeSentenceLocalRange: activeSentenceLocalRange,
             selectedLocalRange: selectedLocalRange,
             isSelectionOwner: isSelectionOwner,
+            hasActiveSelection: hasActiveSelection,
             preferredWidth: preferredWidth,
             onSelection: { localSelection, dictAction in
                 onSelection(localSelection, frameInSurface, dictAction)
@@ -1119,13 +1255,17 @@ private struct ReaderPlaybackBar: View {
     let bookProgress: Double
     let theme: ReaderThemeStyle
 
+    @Environment(LibraryStore.self) private var library
     @Environment(ModelRegistryStore.self) private var models
     @Environment(PlaybackController.self) private var playback
 
+    @State private var cachedVoiceOptions: [TTSVoiceOption] = []
+    @State private var cachedVoiceKey = ""
+
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
-    private var voiceOptions: [TTSVoiceOption] {
-        models.availableVoices(for: runtime, language: bookLanguage)
+    private var voiceCacheKey: String {
+        "\(runtime.rawValue):\(bookLanguage)"
     }
 
     private var selectedVoiceID: String? {
@@ -1134,15 +1274,57 @@ private struct ReaderPlaybackBar: View {
 
     private var selectedVoiceLabel: String {
         guard let id = selectedVoiceID,
-              let match = voiceOptions.first(where: { $0.id == id }) else {
+              let match = cachedVoiceOptions.first(where: { $0.id == id }) else {
             return String(localized: "Auto")
         }
         return match.name
     }
 
+    private var isCurrentBookActive: Bool {
+        playback.activeBookID == bookID && playback.state.isActive
+    }
+
+    private var isAnotherBookActive: Bool {
+        playback.activeBookID != nil && playback.activeBookID != bookID && playback.state.isActive
+    }
+
+    private var isPlayingHere: Bool {
+        playback.activeBookID == bookID && playback.state == .playing
+    }
+
+    private var isLoadingHere: Bool {
+        playback.activeBookID == bookID && playback.state == .loadingModel
+    }
+
+    private var otherBookBannerText: String? {
+        guard isAnotherBookActive else { return nil }
+        let title = playback.activeBookID.flatMap { library.book(for: $0)?.title }
+        switch playback.state {
+        case .playing:
+            return title.map { String(localized: "Playing: \($0)") } ?? String(localized: "Playing another book")
+        case .paused:
+            return title.map { String(localized: "Paused: \($0)") } ?? String(localized: "Paused in another book")
+        case .loadingModel:
+            return title.map { String(localized: "Loading: \($0)") } ?? String(localized: "Loading another book")
+        case .idle, .failed:
+            return nil
+        }
+    }
+
+    private var playButtonAccessibilityLabel: String {
+        if isPlayingHere {
+            return String(localized: "Pause")
+        }
+        if isAnotherBookActive {
+            return String(localized: "Listen to this book")
+        }
+        return String(localized: "Play")
+    }
+
     var body: some View {
         VStack(spacing: 8) {
-            if case .failed(let message) = playback.state {
+            if case .failed(let message) = playback.state,
+               playback.activeBookID == nil || playback.activeBookID == bookID {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -1150,9 +1332,30 @@ private struct ReaderPlaybackBar: View {
                     .padding(.horizontal, 8)
             }
 
+            if let otherBookBannerText {
+                HStack(spacing: 8) {
+                    Image(systemName: playback.state == .playing ? "speaker.wave.2.fill" : "pause.circle")
+                        .font(.caption2)
+                        .foregroundStyle(theme.accent)
+                    Text(otherBookBannerText)
+                        .font(.caption2)
+                        .foregroundStyle(theme.secondaryInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Stop") {
+                        Task { await playback.stop() }
+                    }
+                    .font(.caption2.weight(.medium))
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(theme.accent)
+                }
+                .padding(.horizontal, 4)
+            }
+
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(playback.activeComputeBackend.map { "\(activeModelName) · \($0.localizedShortLabel)" } ?? activeModelName)
+                    let backendLabel = isCurrentBookActive ? playback.activeComputeBackend?.localizedShortLabel : nil
+                    Text(backendLabel.map { "\(activeModelName) · \($0)" } ?? activeModelName)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(theme.ink)
                         .lineLimit(1)
@@ -1167,7 +1370,7 @@ private struct ReaderPlaybackBar: View {
                 Button {
                     Task { await playback.togglePlayPause(bookID: bookID, fallbackPosition: fallbackPosition) }
                 } label: {
-                    if playback.state == .loadingModel {
+                    if isLoadingHere {
                         ProgressView()
                             .controlSize(.small)
                             .tint(.white)
@@ -1181,12 +1384,14 @@ private struct ReaderPlaybackBar: View {
                 .buttonStyle(.borderedProminent)
                 .tint(theme.accent)
                 .clipShape(Circle())
+                .accessibilityLabel(playButtonAccessibilityLabel)
+                .help(playButtonAccessibilityLabel)
 
                 Spacer()
 
                 Menu {
                     Button {
-                        Task { await playback.selectVoice(nil, language: bookLanguage) }
+                        selectVoice(nil)
                     } label: {
                         HStack {
                             Text("Auto")
@@ -1196,11 +1401,11 @@ private struct ReaderPlaybackBar: View {
                         }
                     }
 
-                    if !voiceOptions.isEmpty {
+                    if !cachedVoiceOptions.isEmpty {
                         Divider()
-                        ForEach(voiceOptions) { option in
+                        ForEach(cachedVoiceOptions) { option in
                             Button {
-                                Task { await playback.selectVoice(option.id, language: bookLanguage) }
+                                selectVoice(option.id)
                             } label: {
                                 HStack {
                                     Text(option.name)
@@ -1252,13 +1457,31 @@ private struct ReaderPlaybackBar: View {
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
         .frame(maxWidth: 640)
+        .onAppear {
+            refreshVoicesIfNeeded()
+        }
+        .onChange(of: voiceCacheKey) { _, _ in
+            refreshVoicesIfNeeded()
+        }
     }
 
-    private var isPlayingHere: Bool {
-        playback.activeBookID == bookID && playback.state == .playing
+    private func refreshVoicesIfNeeded() {
+        let key = voiceCacheKey
+        guard cachedVoiceKey != key else { return }
+        cachedVoiceKey = key
+        cachedVoiceOptions = models.availableVoices(for: runtime, language: bookLanguage)
+    }
+
+    private func selectVoice(_ voiceID: String?) {
+        if isAnotherBookActive {
+            // Update this book's voice preference without disrupting another book's active playback.
+            models.setSelectedVoice(voiceID, for: runtime, language: bookLanguage)
+        } else {
+            Task { await playback.selectVoice(voiceID, language: bookLanguage) }
+        }
     }
 
     private func formatRate(_ rate: Float) -> String {
-        String(format: "%.2gx", rate)
+        ReaderNumberFormatting.formatMultiplier(Double(rate), suffix: "x")
     }
 }

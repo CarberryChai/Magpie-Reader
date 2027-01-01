@@ -68,7 +68,7 @@ struct ReaderAppearancePopover: View {
                         Button {
                             store.appearance.lineHeightMultiple = preset
                         } label: {
-                            Text(String(format: "%.2g×", preset))
+                            Text(ReaderNumberFormatting.formatMultiplier(preset, suffix: "×"))
                                 .font(.caption.monospacedDigit().weight(isSelected ? .semibold : .regular))
                                 .frame(maxWidth: .infinity)
                         }
@@ -172,5 +172,8 @@ struct ReaderAppearancePopover: View {
         }
         .padding(18)
         .frame(minWidth: 320)
+        .onDisappear {
+            appearanceStore.flushPendingSave()
+        }
     }
 }

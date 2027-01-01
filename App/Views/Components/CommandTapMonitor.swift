@@ -100,22 +100,27 @@ struct CommandTapMonitor: NSViewRepresentable {
                     return false
                 }
 
+                let textView = window.firstResponder as? NSTextView
+                let hasTextViewSelection = textView.map { !$0.isEditable && $0.selectedRange().length > 0 } ?? false
+                let isSelectingText = hasActiveSelection || hasTextViewSelection
+
                 switch event.keyCode {
                 case 123: // Left arrow
+                    guard !isSelectingText else { return false }
                     onKeyboardCommand(.previousPage)
                     return true
                 case 124: // Right arrow
+                    guard !isSelectingText else { return false }
                     onKeyboardCommand(.nextPage)
                     return true
                 case 49: // Space
+                    guard !isSelectingText else { return false }
                     if !event.isARepeat {
                         onKeyboardCommand(.togglePlayback)
                     }
                     return true
                 case 53: // Escape
-                    let textView = window.firstResponder as? NSTextView
-                    let hasTextViewSelection = textView.map { !$0.isEditable && $0.selectedRange().length > 0 } ?? false
-                    guard hasActiveSelection || hasTextViewSelection else {
+                    guard isSelectingText else {
                         return false
                     }
                     if hasTextViewSelection {
