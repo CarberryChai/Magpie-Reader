@@ -1,12 +1,45 @@
 import ImageIO
 import SwiftUI
 
+@MainActor
+private final class CoverImageBox {
+    let image: CGImage
+
+    init(image: CGImage) {
+        self.image = image
+    }
+}
+
+@MainActor
+private enum CoverImageCache {
+    static let cache: NSCache<NSString, CoverImageBox> = {
+        let cache = NSCache<NSString, CoverImageBox>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+
+    static func image(forKey key: String) -> CGImage? {
+        cache.object(forKey: key as NSString)?.image
+    }
+
+    static func insert(_ image: CGImage, forKey key: String) {
+        let byteCost = max(1, image.bytesPerRow * image.height)
+        cache.setObject(CoverImageBox(image: image), forKey: key as NSString, cost: byteCost)
+    }
+}
+
 struct CoverImageView: View {
     let url: URL?
     let title: String
     var author: String = ""
 
+    @Environment(\.displayScale) private var displayScale
     @State private var loadedImage: CGImage?
+
+    private var targetMaxPixelSize: Int {
+        max(240, Int(ceil(260 * max(1, displayScale))))
+    }
 
     private static let coverPalettes: [(Color, Color)] = [
         (Color(red: 0.24, green: 0.34, blue: 0.45), Color(red: 0.16, green: 0.23, blue: 0.32)),
@@ -58,22 +91,42 @@ struct CoverImageView: View {
                 bookShape
                     .strokeBorder(Color.black.opacity(0.14), lineWidth: 0.5)
             )
-            .task(id: url) {
+            .task(id: "\(url?.path ?? "")|\(targetMaxPixelSize)") {
                 guard let url else {
                     loadedImage = nil
                     return
                 }
+                let maxPixelSize = targetMaxPixelSize
+                let cacheKey = "\(url.path)|\(maxPixelSize)"
+                if let cached = CoverImageCache.image(forKey: cacheKey) {
+                    loadedImage = cached
+                    return
+                }
                 let image = await Task.detached(priority: .utility) { () -> CGImage? in
-                    Self.decodeCoverImage(at: url)
+                    Self.decodeCoverThumbnail(at: url, maxPixelSize: maxPixelSize)
                 }.value
+                guard !Task.isCancelled else { return }
+                if let image {
+                    CoverImageCache.insert(image, forKey: cacheKey)
+                }
                 loadedImage = image
             }
     }
 
-    private nonisolated static func decodeCoverImage(at url: URL) -> CGImage? {
-        guard let data = try? Data(contentsOf: url),
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+    private nonisolated static func decodeCoverThumbnail(at url: URL, maxPixelSize: Int) -> CGImage? {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
               image.width > 0,
               image.height > 0 else {
             return nil

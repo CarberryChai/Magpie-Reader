@@ -9,9 +9,33 @@ struct SettingsView: View {
     @State private var tokenFeedback: String?
     @State private var isAddModelPresented = false
     @State private var actionError: String?
+    @State private var dismissedModelsError: String?
+
+    private var visibleModelsError: String? {
+        guard let error = models.lastError, error != dismissedModelsError else { return nil }
+        return error
+    }
 
     var body: some View {
         Form {
+            if let error = visibleModelsError {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Dismiss") {
+                            dismissedModelsError = error
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                }
+            }
+
             Section {
                 ForEach(models.catalog) { descriptor in
                     ModelRowView(
@@ -101,10 +125,15 @@ struct SettingsView: View {
                         in: 0.75...2.0,
                         step: 0.05
                     )
-                    Text(String(format: "%.2gx", playback.playbackRate))
+                    Text(ReaderNumberFormatting.formatMultiplier(Double(playback.playbackRate), suffix: "x"))
                         .font(.body.monospacedDigit())
                         .frame(width: 48, alignment: .trailing)
                 }
+            }
+        }
+        .onChange(of: models.lastError) { _, newValue in
+            if newValue == nil {
+                dismissedModelsError = nil
             }
         }
         .formStyle(.grouped)

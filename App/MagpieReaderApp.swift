@@ -13,11 +13,11 @@ struct MagpieReaderApp: App {
         let modelStore = ModelRegistryStore()
         let playbackController = PlaybackController(library: libraryStore, models: modelStore)
         let appearanceStore = ReaderAppearanceStore()
-        modelStore.onWillInvalidateActiveModel = { _ in
-            await playbackController.unloadEngine()
+        modelStore.onWillInvalidateActiveModel = { [weak playbackController] _ in
+            await playbackController?.unloadEngine()
         }
-        modelStore.onNeuralEngineBecameReady = { _ in
-            await playbackController.markModelNeedsReloadIfIdle()
+        modelStore.onNeuralEngineBecameReady = { [weak playbackController] _ in
+            await playbackController?.markModelNeedsReloadIfIdle()
         }
 
         _library = State(initialValue: libraryStore)

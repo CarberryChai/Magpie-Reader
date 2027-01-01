@@ -19,8 +19,14 @@ struct BookshelfView: View {
     @State private var isImporterPresented = false
     @State private var isSettingsSheetPresented = false
     @State private var importError: String?
+    @State private var dismissedLibraryError: String?
     @State private var isDropTargeted = false
     @State private var containerWidth: CGFloat = 680
+
+    private var visibleLibraryError: String? {
+        guard let error = library.lastError, error != dismissedLibraryError else { return nil }
+        return error
+    }
 
     private var columnCount: Int {
         max(2, Int((containerWidth - 48) / 168))
@@ -37,11 +43,47 @@ struct BookshelfView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if library.books.isEmpty {
-                    emptyState
-                } else {
-                    bookshelfScroll
+            VStack(spacing: 0) {
+                if let error = visibleLibraryError {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            dismissedLibraryError = error
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss error")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.75)
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                }
+
+                Group {
+                    if library.books.isEmpty {
+                        emptyState
+                    } else {
+                        bookshelfScroll
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .onChange(of: library.lastError) { _, newValue in
+                if newValue == nil {
+                    dismissedLibraryError = nil
                 }
             }
             .background(shelfBackdropColor)
