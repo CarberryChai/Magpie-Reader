@@ -148,10 +148,9 @@ public actor NeuTTSSynthesizer: TTSSynthesizer {
         #endif
     }
 
-    private static let requiredFiles = [
-        "neutts-backbone-q8_0.gguf",
-        "neutts-decoder-q8_0.gguf",
-    ]
+    public static var requiredWeightFiles: [String] {
+        TTSRuntimeKind.neuTTS.requiredWeightFilenames
+    }
 
     private let voiceCatalog: NeuTTSVoiceCatalog
     private var loadedDirectory: URL?
@@ -181,7 +180,7 @@ public actor NeuTTSSynthesizer: TTSSynthesizer {
         }
 
         let fm = FileManager.default
-        let missing = Self.requiredFiles.filter {
+        let missing = Self.requiredWeightFiles.filter {
             !fm.fileExists(atPath: modelDirectory.appendingPathComponent($0).path)
         }
         guard missing.isEmpty else {
@@ -190,8 +189,8 @@ public actor NeuTTSSynthesizer: TTSSynthesizer {
 
         #if canImport(NeuTTS)
         await unload()
-        let backbonePath = modelDirectory.appendingPathComponent("neutts-backbone-q8_0.gguf").path
-        let decoderPath = modelDirectory.appendingPathComponent("neutts-decoder-q8_0.gguf").path
+        let backbonePath = modelDirectory.appendingPathComponent(TTSRuntimeKind.neuTTSBackboneFilename).path
+        let decoderPath = modelDirectory.appendingPathComponent(TTSRuntimeKind.neuTTSDecoderFilename).path
 
         let bundleDataDir = Bundle(identifier: "com.neuphonic.NeuTTS")?.path(forResource: "neutts-data", ofType: nil)
         let localDataDir = modelDirectory.appendingPathComponent("neutts-data")
@@ -211,14 +210,23 @@ public actor NeuTTSSynthesizer: TTSSynthesizer {
 
         guard status == NEUTTS_OK, let opened = handle else {
             let message = neutts_last_error().map { String(cString: $0) } ?? "status \(status.rawValue)"
+            loadedDirectory = nil
             throw TTSSynthesizerError.modelLoadFailed(message)
         }
 
-        _ = neutts_model_prepare(opened)
+        let prepareStatus = neutts_model_prepare(opened)
+        guard prepareStatus == NEUTTS_OK else {
+            let message = neutts_last_error().map { String(cString: $0) } ?? "status \(prepareStatus.rawValue)"
+            neutts_model_close(opened)
+            modelHandle = nil
+            loadedDirectory = nil
+            throw TTSSynthesizerError.modelLoadFailed("Failed to prepare model: \(message)")
+        }
+
         modelHandle = opened
         loadedDirectory = modelDirectory
         #else
-        loadedDirectory = modelDirectory
+        loadedDirectory = nil
         throw TTSSynthesizerError.runtimeNotLinked(
             "Model weights are ready, but the NeuTTS runtime XCFramework is not linked in this build. Run scripts/setup_neutts.sh to build it, or switch to System Speech in Settings."
         )

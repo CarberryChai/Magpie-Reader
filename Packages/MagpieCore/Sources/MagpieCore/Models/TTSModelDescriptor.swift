@@ -4,10 +4,26 @@ public enum TTSRuntimeKind: String, Codable, Sendable, CaseIterable {
     case system
     case neuTTS
 
+    public static let neuTTSBackboneFilename = "neutts-backbone-q8_0.gguf"
+    public static let neuTTSDecoderFilename = "neutts-decoder-q8_0.gguf"
+
     public var displayName: String {
         switch self {
         case .system: "System Speech"
         case .neuTTS: "NeuTTS (GGUF)"
+        }
+    }
+
+    /// Canonical weight files required in a local model directory for this runtime.
+    public var requiredWeightFilenames: [String] {
+        switch self {
+        case .system:
+            []
+        case .neuTTS:
+            [
+                Self.neuTTSBackboneFilename,
+                Self.neuTTSDecoderFilename,
+            ]
         }
     }
 }
@@ -134,6 +150,9 @@ public enum DefaultModelCatalog {
         isBuiltIn: true
     )
 
+    /// Note: Weight files target unpinned `resolve/main/` URLs and upstream SHA256 values are not
+    /// hardcoded in this repository; pinning `expectedSHA256` requires pinning an upstream revision.
+    /// `SHA256SUMS` is therefore required (non-optional) and every downloaded weight is verified against it.
     public static let neuTTSMini1 = TTSModelDescriptor(
         id: neuTTSMini1ID,
         name: "NeuTTS Mini 1",
@@ -143,19 +162,16 @@ public enum DefaultModelCatalog {
         homepageURL: URL(string: "https://huggingface.co/neuphonic/neutts-mini-1"),
         isGated: true,
         estimatedSizeMB: 81,
-        files: [
+        files: TTSRuntimeKind.neuTTS.requiredWeightFilenames.map { filename in
             ModelFileSpec(
-                relativePath: "neutts-backbone-q8_0.gguf",
-                remoteURL: URL(string: "https://huggingface.co/neuphonic/neutts-mini-1/resolve/main/neutts-backbone-q8_0.gguf")!
-            ),
-            ModelFileSpec(
-                relativePath: "neutts-decoder-q8_0.gguf",
-                remoteURL: URL(string: "https://huggingface.co/neuphonic/neutts-mini-1/resolve/main/neutts-decoder-q8_0.gguf")!
-            ),
+                relativePath: filename,
+                remoteURL: URL(string: "https://huggingface.co/neuphonic/neutts-mini-1/resolve/main/\(filename)")!
+            )
+        } + [
             ModelFileSpec(
                 relativePath: "SHA256SUMS",
                 remoteURL: URL(string: "https://huggingface.co/neuphonic/neutts-mini-1/resolve/main/SHA256SUMS")!,
-                isOptional: true
+                isOptional: false
             ),
         ],
         licenseSummary: "NeuTTS Open License 1.1",
