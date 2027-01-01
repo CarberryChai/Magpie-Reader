@@ -2,10 +2,30 @@ import AVFoundation
 import Foundation
 import Synchronization
 
+public enum AudioOutputError: Error, LocalizedError, Equatable, Sendable {
+    case engineConfigurationChanged
+    case audioSessionInterrupted
+    case audioRouteUnavailable
+    case invalidAudioFormat
+
+    public var errorDescription: String? {
+        switch self {
+        case .engineConfigurationChanged:
+            String(localized: "Audio output configuration changed during playback.", bundle: .main)
+        case .audioSessionInterrupted:
+            String(localized: "Audio playback was interrupted.", bundle: .main)
+        case .audioRouteUnavailable:
+            String(localized: "Audio output device became unavailable.", bundle: .main)
+        case .invalidAudioFormat:
+            String(localized: "Failed to configure the audio output format.", bundle: .main)
+        }
+    }
+}
+
 public protocol AudioOutput: Sendable {
     func play(chunk: AudioChunk, rate: Float) async throws
     func pause() async
-    func resume() async
+    func resume() async throws
     func stop() async
     func setRate(_ rate: Float) async
 }
@@ -27,16 +47,70 @@ public final class AVAudioEngineOutput: AudioOutput, @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let timePitch = AVAudioUnitTimePitch()
+    private let notificationCenter: NotificationCenter
+    private var notificationTokens: [NSObjectProtocol] = []
 
     private var currentSampleRate: Double?
     private var isPaused = false
     private var activePlaybackID: UUID?
     private var activeContinuation: CheckedContinuation<Void, Error>?
 
-    public init() {}
+    internal var observedEngine: AVAudioEngine { engine }
+
+    public init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+        registerAudioNotifications()
+    }
 
     deinit {
+        for token in notificationTokens {
+            notificationCenter.removeObserver(token)
+        }
         activeContinuation?.resume(throwing: CancellationError())
+    }
+
+    private func registerAudioNotifications() {
+        let configToken = notificationCenter.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.enqueue { [weak self] in
+                self?.handleConfigurationChangeOnQueue()
+            }
+        }
+        notificationTokens.append(configToken)
+
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        let interruptionToken = notificationCenter.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let type = rawType.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            guard type == .began else { return }
+            self?.enqueue { [weak self] in
+                self?.handleSessionInterruptionOnQueue()
+            }
+        }
+        notificationTokens.append(interruptionToken)
+
+        let routeToken = notificationCenter.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+            guard reason == .oldDeviceUnavailable else { return }
+            self?.enqueue { [weak self] in
+                self?.handleRouteUnavailableOnQueue()
+            }
+        }
+        notificationTokens.append(routeToken)
+        #endif
     }
 
     private func enqueue(_ work: @escaping @Sendable () -> Void) {
@@ -47,6 +121,36 @@ public final class AVAudioEngineOutput: AudioOutput, @unchecked Sendable {
         await withCheckedContinuation { continuation in
             enqueue {
                 continuation.resume(returning: work())
+            }
+        }
+    }
+
+    internal func runThrowingOnAudioQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            enqueue {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    internal func awaitPendingContinuationForTesting(
+        onRegistered: @escaping @Sendable () -> Void = {}
+    ) async throws {
+        let playbackID = UUID()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            enqueue { [weak self] in
+                guard let self else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.activeContinuation?.resume(throwing: CancellationError())
+                self.activePlaybackID = playbackID
+                self.activeContinuation = continuation
+                onRegistered()
             }
         }
     }
@@ -94,16 +198,26 @@ public final class AVAudioEngineOutput: AudioOutput, @unchecked Sendable {
         }
     }
 
-    public func resume() async {
-        await runOnAudioQueue { [weak self] in
+    public func resume() async throws {
+        try await runThrowingOnAudioQueue { [weak self] in
             guard let self else { return }
             self.isPaused = false
             guard self.isGraphPrepared else { return }
-            if !self.engine.isRunning {
-                try? self.engine.start()
-            }
-            if !self.playerNode.isPlaying {
-                try? self.playerNode.playAudio()
+            do {
+                #if os(iOS)
+                let session = AVAudioSession.sharedInstance()
+                try session.setActive(true)
+                #endif
+                if !self.engine.isRunning {
+                    try self.engine.start()
+                }
+                if !self.playerNode.isPlaying {
+                    try self.playerNode.playAudio()
+                }
+            } catch {
+                self.isPaused = true
+                self.failActiveContinuationOnQueue(with: error)
+                throw error
             }
         }
     }
@@ -140,8 +254,7 @@ public final class AVAudioEngineOutput: AudioOutput, @unchecked Sendable {
                 pcmFormat: format,
                 frameCapacity: AVAudioFrameCount(chunk.samples.count)
             ) else {
-                continuation.resume()
-                return
+                throw AudioOutputError.invalidAudioFormat
             }
 
             buffer.frameLength = AVAudioFrameCount(chunk.samples.count)
@@ -176,15 +289,44 @@ public final class AVAudioEngineOutput: AudioOutput, @unchecked Sendable {
 
     private func stopOnQueue() {
         isPaused = false
+        failActiveContinuationOnQueue(with: CancellationError())
+    }
+
+    private func failActiveContinuationOnQueue(with error: Error) {
         activePlaybackID = nil
         if isGraphPrepared {
             playerNode.stop()
         }
         if let continuation = activeContinuation {
             activeContinuation = nil
-            continuation.resume(throwing: CancellationError())
+            continuation.resume(throwing: error)
         }
     }
+
+    private func handleConfigurationChangeOnQueue() {
+        guard isGraphPrepared || activeContinuation != nil else { return }
+        if engine.attachedNodes.contains(playerNode) {
+            playerNode.stop()
+        }
+        if engine.isRunning {
+            engine.stop()
+        }
+        currentSampleRate = nil
+        isPaused = false
+        failActiveContinuationOnQueue(with: AudioOutputError.engineConfigurationChanged)
+    }
+
+    #if os(iOS)
+    private func handleSessionInterruptionOnQueue() {
+        isPaused = true
+        failActiveContinuationOnQueue(with: AudioOutputError.audioSessionInterrupted)
+    }
+
+    private func handleRouteUnavailableOnQueue() {
+        isPaused = true
+        failActiveContinuationOnQueue(with: AudioOutputError.audioRouteUnavailable)
+    }
+    #endif
 
     private func cancelIfActiveOnQueue(playbackID: UUID) {
         guard activePlaybackID == playbackID else { return }
@@ -232,7 +374,7 @@ public final class AVAudioEngineOutput: AudioOutput, @unchecked Sendable {
             channels: 1,
             interleaved: false
         ) else {
-            return
+            throw AudioOutputError.invalidAudioFormat
         }
 
         try engine.connectNode(playerNode, to: timePitch, format: format)

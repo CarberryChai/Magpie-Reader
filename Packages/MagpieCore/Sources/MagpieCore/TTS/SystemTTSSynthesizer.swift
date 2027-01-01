@@ -1,10 +1,65 @@
 import AVFoundation
 import Foundation
+import Synchronization
+
+internal protocol SpeechSynthesizerDriver: AnyObject {
+    func write(
+        utterance: AVSpeechUtterance,
+        onBuffer: @escaping @Sendable (AVAudioBuffer) -> Void,
+        onComplete: @escaping @Sendable () -> Void
+    )
+    func stopSpeaking()
+}
+
+private final class SystemSpeechSynthesizerDriver: SpeechSynthesizerDriver {
+    private final class DelegateProxy: NSObject, AVSpeechSynthesizerDelegate {
+        private let onComplete: @Sendable () -> Void
+
+        init(onComplete: @escaping @Sendable () -> Void) {
+            self.onComplete = onComplete
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+            onComplete()
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+            onComplete()
+        }
+    }
+
+    private let synthesizer = AVSpeechSynthesizer()
+    private var delegateProxy: DelegateProxy?
+
+    func write(
+        utterance: AVSpeechUtterance,
+        onBuffer: @escaping @Sendable (AVAudioBuffer) -> Void,
+        onComplete: @escaping @Sendable () -> Void
+    ) {
+        let proxy = DelegateProxy(onComplete: onComplete)
+        delegateProxy = proxy
+        synthesizer.delegate = proxy
+        synthesizer.write(utterance, toBufferCallback: onBuffer)
+    }
+
+    func stopSpeaking() {
+        synthesizer.stopSpeaking(at: .immediate)
+        synthesizer.delegate = nil
+        delegateProxy = nil
+    }
+}
 
 public final class SystemTTSSynthesizer: TTSSynthesizer {
     public let runtime: TTSRuntimeKind = .system
+    private let driverFactory: @Sendable () -> any SpeechSynthesizerDriver
 
-    public init() {}
+    public init() {
+        self.driverFactory = { SystemSpeechSynthesizerDriver() }
+    }
+
+    internal init(driverFactory: @escaping @Sendable () -> any SpeechSynthesizerDriver) {
+        self.driverFactory = driverFactory
+    }
 
     public static func availableVoiceOptions(forLanguage language: String? = nil) -> [TTSVoiceOption] {
         var seen: Set<String> = []
@@ -64,14 +119,18 @@ public final class SystemTTSSynthesizer: TTSSynthesizer {
         voiceID: String?,
         language: String?
     ) -> AsyncThrowingStream<AudioChunk, Error> {
-        AsyncThrowingStream { continuation in
+        let driverFactory = self.driverFactory
+        return AsyncThrowingStream { continuation in
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 continuation.finish()
                 return
             }
 
-            let session = SpeechBufferSession(continuation: continuation)
+            let session = SpeechBufferSession(
+                continuation: continuation,
+                driverFactory: driverFactory
+            )
             continuation.onTermination = { _ in
                 session.cancel()
             }
@@ -81,66 +140,78 @@ public final class SystemTTSSynthesizer: TTSSynthesizer {
 }
 
 /// Bridges AVSpeechSynthesizer's callback + delegate APIs to an AsyncThrowingStream.
-/// Invariant: `synthesizer`, `delegateProxy`, and `finished` are guarded by `lock` so cancel and callbacks never race.
+/// Invariant:
+/// - `finished` is an atomic `Mutex<Bool>` checked on all threads before yielding or writing.
+/// - `driver` is created, written to, stopped, and cleared strictly on `DispatchQueue.main`,
+///   eliminating cancel-before-write and cross-thread `stopSpeaking` races.
 private final class SpeechBufferSession: @unchecked Sendable {
-    private final class DelegateProxy: NSObject, AVSpeechSynthesizerDelegate {
-        private let onComplete: @Sendable () -> Void
-
-        init(onComplete: @escaping @Sendable () -> Void) {
-            self.onComplete = onComplete
-        }
-
-        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-            onComplete()
-        }
-
-        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-            onComplete()
-        }
-    }
-
-    private let lock = NSLock()
-    private var synthesizer: AVSpeechSynthesizer?
-    private var delegateProxy: DelegateProxy?
-    private var finished = false
+    private let finished = Mutex(false)
+    private let driverFactory: @Sendable () -> any SpeechSynthesizerDriver
+    private var driver: (any SpeechSynthesizerDriver)?
     private let continuation: AsyncThrowingStream<AudioChunk, Error>.Continuation
 
-    init(continuation: AsyncThrowingStream<AudioChunk, Error>.Continuation) {
+    init(
+        continuation: AsyncThrowingStream<AudioChunk, Error>.Continuation,
+        driverFactory: @escaping @Sendable () -> any SpeechSynthesizerDriver
+    ) {
         self.continuation = continuation
+        self.driverFactory = driverFactory
+    }
+
+    private var isFinished: Bool {
+        finished.withLock { $0 }
+    }
+
+    @discardableResult
+    private func markFinished() -> Bool {
+        finished.withLock { alreadyFinished in
+            guard !alreadyFinished else { return false }
+            alreadyFinished = true
+            return true
+        }
     }
 
     func start(text: String, voiceID: String?, language: String?) {
-        // Start on the main run loop so AVSpeechSynthesizerDelegate callbacks always fire reliably.
+        // Serialize start/write and cancel/stopSpeaking on the main queue so
+        // AVSpeechSynthesizerDelegate callbacks fire reliably and never race with cancellation.
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let alreadyFinished = self.lock.withLock { self.finished }
-            guard !alreadyFinished else { return }
+            self?.startOnMain(text: text, voiceID: voiceID, language: language)
+        }
+    }
 
-            let utterance = AVSpeechUtterance(string: text)
-            if let voiceID, let voice = AVSpeechSynthesisVoice(identifier: voiceID) {
-                utterance.voice = voice
-            } else if let language, let voice = AVSpeechSynthesisVoice(language: language) {
-                utterance.voice = voice
-            } else {
-                utterance.voice = Self.detectVoice(for: text)
-            }
+    func cancel() {
+        // Mark finished synchronously so any pending startOnMain or buffer callback bails out immediately.
+        markFinished()
+        // Capture self strongly so stopSpeaking() always executes on the main queue even if
+        // continuation.onTermination releases the last external reference to this session.
+        DispatchQueue.main.async {
+            self.cancelOnMain()
+        }
+    }
 
-            let synthesizer = AVSpeechSynthesizer()
-            let proxy = DelegateProxy { [weak self] in
-                self?.finish()
-            }
-            synthesizer.delegate = proxy
+    private func startOnMain(text: String, voiceID: String?, language: String?) {
+        guard !isFinished else { return }
 
-            self.lock.withLock {
-                self.synthesizer = synthesizer
-                self.delegateProxy = proxy
-            }
+        let utterance = AVSpeechUtterance(string: text)
+        if let voiceID, let voice = AVSpeechSynthesisVoice(identifier: voiceID) {
+            utterance.voice = voice
+        } else if let language, let voice = AVSpeechSynthesisVoice(language: language) {
+            utterance.voice = voice
+        } else {
+            utterance.voice = Self.detectVoice(for: text)
+        }
 
-            synthesizer.write(utterance) { [weak self] buffer in
-                guard let self else { return }
-                let isFinished = self.lock.withLock { self.finished }
-                guard !isFinished else { return }
+        let driver = driverFactory()
 
+        // Re-check immediately before calling write(...) so a concurrent cancel() from another thread
+        // can never be overtaken by a late write().
+        guard !isFinished else { return }
+        self.driver = driver
+
+        driver.write(
+            utterance: utterance,
+            onBuffer: { [weak self] buffer in
+                guard let self, !self.isFinished else { return }
                 guard let pcmBuffer = buffer as? AVAudioPCMBuffer else {
                     return
                 }
@@ -152,36 +223,29 @@ private final class SpeechBufferSession: @unchecked Sendable {
                 }
 
                 let samples = Self.extractMonoFloatSamples(from: pcmBuffer)
-                if !samples.isEmpty {
+                if !samples.isEmpty, !self.isFinished {
                     self.continuation.yield(
                         AudioChunk(samples: samples, sampleRate: pcmBuffer.format.sampleRate)
                     )
                 }
+            },
+            onComplete: { [weak self] in
+                self?.finish()
             }
-        }
+        )
     }
 
-    func cancel() {
-        let synthesizer = lock.withLock { () -> AVSpeechSynthesizer? in
-            self.finished = true
-            let synth = self.synthesizer
-            self.synthesizer = nil
-            self.delegateProxy = nil
-            return synth
-        }
-        synthesizer?.stopSpeaking(at: .immediate)
+    private func cancelOnMain() {
+        let activeDriver = driver
+        driver = nil
+        activeDriver?.stopSpeaking()
     }
 
     private func finish() {
-        let shouldFinish = lock.withLock { () -> Bool in
-            guard !self.finished else { return false }
-            self.finished = true
-            self.synthesizer = nil
-            self.delegateProxy = nil
-            return true
-        }
-        if shouldFinish {
-            continuation.finish()
+        guard markFinished() else { return }
+        continuation.finish()
+        DispatchQueue.main.async {
+            self.driver = nil
         }
     }
 

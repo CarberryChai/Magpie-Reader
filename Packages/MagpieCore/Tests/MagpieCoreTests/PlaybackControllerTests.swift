@@ -54,7 +54,7 @@ private final class MockAudioOutput: AudioOutput {
         state.withLock { $0.paused += 1 }
     }
 
-    func resume() async {
+    func resume() async throws {
         state.withLock { $0.resumed += 1 }
     }
 
@@ -91,11 +91,16 @@ struct PlaybackControllerTests {
         )
         let mockSynth = MockTTSSynthesizer()
         let mockAudio = MockAudioOutput()
+        let suiteName = "com.magpie.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
         let controller = PlaybackController(
             library: library,
             models: models,
             audioOutput: mockAudio,
-            synthesizerFactory: { _ in mockSynth }
+            synthesizerFactory: { _ in mockSynth },
+            userDefaults: defaults
         )
         models.onWillInvalidateActiveModel = { _ in
             await controller.unloadEngine()
@@ -157,20 +162,20 @@ struct PlaybackControllerTests {
         #expect(controller.state == .idle)
     }
 
-    @Test func avAudioEngineOutputHandlesControlsBeforeGraphPreparation() async {
+    @Test func avAudioEngineOutputHandlesControlsBeforeGraphPreparation() async throws {
         let output = AVAudioEngineOutput()
         await output.pause()
-        await output.resume()
+        try await output.resume()
         await output.setRate(1.25)
         await output.stop()
     }
 
-    @Test func avAudioEngineOutputRunsAudioWorkAtDefaultQoSFromUserInitiatedCaller() async {
+    @Test func avAudioEngineOutputRunsAudioWorkAtDefaultQoSFromUserInitiatedCaller() async throws {
         let output = AVAudioEngineOutput()
-        let queueQoS = await Task(priority: .userInitiated) {
+        let queueQoS = try await Task(priority: .userInitiated) {
             let qos = await output.runOnAudioQueue { qos_class_self() }
             await output.pause()
-            await output.resume()
+            try await output.resume()
             await output.setRate(1.2)
             await output.stop()
             return qos
