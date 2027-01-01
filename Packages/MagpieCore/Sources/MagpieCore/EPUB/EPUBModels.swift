@@ -116,17 +116,20 @@ public struct EPUBBookSummary: Equatable, Sendable {
     public let spinePaths: [String]
     public let toc: [TOCEntry]
     public let chapterParagraphCounts: [Int]
+    public let chapterBlockCounts: [Int]
 
     public init(
         metadata: EPUBMetadata,
         spinePaths: [String],
         toc: [TOCEntry],
-        chapterParagraphCounts: [Int]
+        chapterParagraphCounts: [Int],
+        chapterBlockCounts: [Int]? = nil
     ) {
         self.metadata = metadata
         self.spinePaths = spinePaths
         self.toc = toc
         self.chapterParagraphCounts = chapterParagraphCounts
+        self.chapterBlockCounts = chapterBlockCounts ?? chapterParagraphCounts
     }
 }
 
@@ -137,6 +140,8 @@ public enum EPUBError: Error, LocalizedError, Equatable, Sendable {
     case invalidPackageDocument
     case emptySpine
     case missingChapter(String)
+    case entryTooLarge(path: String, limitBytes: Int)
+    case archiveBudgetExceeded(limitBytes: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -152,6 +157,10 @@ public enum EPUBError: Error, LocalizedError, Equatable, Sendable {
             String(localized: "EPUB contains no readable chapters.", bundle: .main)
         case .missingChapter(let path):
             String(localized: "Missing chapter entry at \(path).", bundle: .main)
+        case .entryTooLarge(let path, let limitBytes):
+            String(localized: "EPUB entry \(path) exceeds the maximum allowed size of \(limitBytes) bytes.", bundle: .main)
+        case .archiveBudgetExceeded(let limitBytes):
+            String(localized: "EPUB total decompressed size exceeds the maximum allowed budget of \(limitBytes) bytes.", bundle: .main)
         }
     }
 }

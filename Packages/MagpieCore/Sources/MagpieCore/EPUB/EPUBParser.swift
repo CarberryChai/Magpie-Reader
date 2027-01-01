@@ -3,12 +3,40 @@ import ImageIO
 import ZIPFoundation
 
 public struct EPUBParser: Sendable {
-    public init() {}
+    public static let defaultMaxEntryBytes: Int = 32 * 1024 * 1024
+    public static let defaultMaxTotalInspectBytes: Int = 128 * 1024 * 1024
+    public static let defaultMaxImagePixelDimension: Int = 2048
+    public static let maxImageTotalPixels: Int = 100_000_000
+    private static let maxInitialReserveCapacity: Int = 1 * 1024 * 1024
+
+    public let maxEntryBytes: Int
+    public let maxTotalInspectBytes: Int
+
+    public init(
+        maxEntryBytes: Int = EPUBParser.defaultMaxEntryBytes,
+        maxTotalInspectBytes: Int = EPUBParser.defaultMaxTotalInspectBytes
+    ) {
+        self.maxEntryBytes = max(1, maxEntryBytes)
+        self.maxTotalInspectBytes = max(1, maxTotalInspectBytes)
+    }
+
+    private struct DecompressionBudget {
+        let limit: Int
+        var remaining: Int
+
+        init(limit: Int) {
+            self.limit = max(1, limit)
+            self.remaining = self.limit
+        }
+    }
 
     public func inspect(at epubURL: URL) throws -> EPUBBookSummary {
+        try Task.checkCancellation()
         let archive = try openArchive(at: epubURL)
-        let opfPath = try readContainerOPFPath(from: archive)
-        guard let opfData = try readEntryData(path: opfPath, in: archive) else {
+        var budget = DecompressionBudget(limit: maxTotalInspectBytes)
+
+        let opfPath = try readContainerOPFPath(from: archive, budget: &budget)
+        guard let opfData = try readEntryData(path: opfPath, in: archive, budget: &budget) else {
             throw EPUBError.missingPackageDocument(opfPath)
         }
 
@@ -29,38 +57,96 @@ public struct EPUBParser: Sendable {
         )
 
         var chapterParagraphCounts: [Int] = []
+        var chapterBlockCounts: [Int] = []
         var firstHeadingByChapter: [Int: String] = [:]
+        var validatedImages: [String: Bool] = [:]
         chapterParagraphCounts.reserveCapacity(opf.spinePaths.count)
+        chapterBlockCounts.reserveCapacity(opf.spinePaths.count)
 
         for (index, spinePath) in opf.spinePaths.enumerated() {
-            if let data = try readEntryData(path: spinePath, in: archive) {
+            try Task.checkCancellation()
+            if let data = try readEntryData(path: spinePath, in: archive, budget: &budget) {
                 let blocks = Self.extractBlocks(from: data)
+                let baseDirectory = parentDirectory(of: spinePath)
                 var textCount = 0
+                var imagePaths: [String] = []
                 for block in blocks {
-                    if case .text(let text, let isHeading) = block {
+                    switch block {
+                    case .text(let text, let isHeading):
                         textCount += 1
                         if isHeading, firstHeadingByChapter[index] == nil {
                             firstHeadingByChapter[index] = text
                         }
+                    case .image(let src, _):
+                        let trimmedSrc = src.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedSrc.isEmpty,
+                              !trimmedSrc.lowercased().hasPrefix("data:") else {
+                            continue
+                        }
+                        imagePaths.append(Self.resolvePath(href: trimmedSrc, baseDirectory: baseDirectory))
                     }
                 }
+
+                let readableBlockCount: Int
+                if textCount > 0 {
+                    readableBlockCount = textCount
+                } else {
+                    var validImageCount = 0
+                    for archivePath in imagePaths {
+                        try Task.checkCancellation()
+                        if let cached = validatedImages[archivePath] {
+                            if cached { validImageCount += 1 }
+                            continue
+                        }
+                        let isValid: Bool
+                        do {
+                            if let imageData = try readEntryData(path: archivePath, in: archive, budget: &budget),
+                               Self.imageDimensions(from: imageData) != nil {
+                                isValid = true
+                            } else {
+                                isValid = false
+                            }
+                        } catch let error as CancellationError {
+                            throw error
+                        } catch let error as EPUBError {
+                            switch error {
+                            case .entryTooLarge, .archiveBudgetExceeded:
+                                throw error
+                            default:
+                                isValid = false
+                            }
+                        } catch {
+                            isValid = false
+                        }
+                        validatedImages[archivePath] = isValid
+                        if isValid {
+                            validImageCount += 1
+                        }
+                    }
+                    readableBlockCount = validImageCount
+                }
+
                 chapterParagraphCounts.append(textCount)
+                chapterBlockCounts.append(readableBlockCount)
             } else {
                 chapterParagraphCounts.append(0)
+                chapterBlockCounts.append(0)
             }
         }
 
-        let toc = buildTOC(
+        let toc = try buildTOC(
             from: opf,
             in: archive,
-            firstHeadingByChapter: firstHeadingByChapter
+            firstHeadingByChapter: firstHeadingByChapter,
+            budget: &budget
         )
 
         return EPUBBookSummary(
             metadata: metadata,
             spinePaths: opf.spinePaths,
             toc: toc,
-            chapterParagraphCounts: chapterParagraphCounts
+            chapterParagraphCounts: chapterParagraphCounts,
+            chapterBlockCounts: chapterBlockCounts
         )
     }
 
@@ -70,6 +156,7 @@ public struct EPUBParser: Sendable {
         chapterIndex: Int,
         fallbackTitle: String
     ) throws -> ChapterContent {
+        try Task.checkCancellation()
         let archive = try openArchive(at: epubURL)
         guard let data = try readEntryData(path: spinePath, in: archive) else {
             throw EPUBError.missingChapter(spinePath)
@@ -82,6 +169,7 @@ public struct EPUBParser: Sendable {
         var validatedDimensions: [String: (Int, Int)?] = [:]
 
         for rawBlock in rawBlocks {
+            try Task.checkCancellation()
             switch rawBlock {
             case .text(let text, let isHeading):
                 let paragraph = Paragraph(
@@ -103,13 +191,21 @@ public struct EPUBParser: Sendable {
                 let dims: (Int, Int)?
                 if let cached = validatedDimensions[archivePath] {
                     dims = cached
-                } else if let imageData = try? readEntryData(path: archivePath, in: archive),
-                          let cgImage = Self.decodeImage(from: imageData) {
-                    dims = (cgImage.width, cgImage.height)
-                    validatedDimensions[archivePath] = dims
                 } else {
-                    dims = nil
-                    validatedDimensions[archivePath] = nil
+                    let imageData: Data?
+                    do {
+                        imageData = try readEntryData(path: archivePath, in: archive)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        imageData = nil
+                    }
+                    if let imageData, let inspected = Self.imageDimensions(from: imageData) {
+                        dims = (inspected.width, inspected.height)
+                    } else {
+                        dims = nil
+                    }
+                    validatedDimensions[archivePath] = dims
                 }
 
                 if let dims {
@@ -144,10 +240,54 @@ public struct EPUBParser: Sendable {
         return try readEntryData(path: resourcePath, in: archive)
     }
 
-    public static func decodeImage(from data: Data) -> CGImage? {
+    public static func imageDimensions(from data: Data) -> (width: Int, height: Int)? {
         guard !data.isEmpty,
+              data.count <= defaultMaxEntryBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+        return imageDimensions(from: source)
+    }
+
+    private static func imageDimensions(from source: CGImageSource) -> (width: Int, height: Int)? {
+        guard CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let rawWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let rawHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              rawWidth > 0,
+              rawHeight > 0 else {
+            return nil
+        }
+
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let (width, height) = (5...8).contains(orientation) ? (rawHeight, rawWidth) : (rawWidth, rawHeight)
+        let (totalPixels, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, totalPixels <= maxImageTotalPixels else {
+            return nil
+        }
+        return (width, height)
+    }
+
+    public static func decodeImage(
+        from data: Data,
+        maxPixelDimension: Int = EPUBParser.defaultMaxImagePixelDimension
+    ) -> CGImage? {
+        guard !data.isEmpty,
+              data.count <= defaultMaxEntryBytes,
+              maxPixelDimension > 0,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let dims = imageDimensions(from: source) else {
+            return nil
+        }
+
+        let targetMaxPixelSize = min(maxPixelDimension, max(dims.width, dims.height))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMaxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
               image.width > 0,
               image.height > 0 else {
             return nil
@@ -165,24 +305,79 @@ public struct EPUBParser: Sendable {
         }
     }
 
-    private func readEntryData(path: String, in archive: Archive) throws -> Data? {
+    private func findEntry(path: String, in archive: Archive) -> (entry: Entry, normalizedPath: String)? {
         let normalized = Self.normalizePath(path).precomposedStringWithCanonicalMapping
         let lowered = normalized.lowercased()
         let entry = archive[normalized]
             ?? archive.first { Self.normalizePath($0.path).precomposedStringWithCanonicalMapping == normalized }
             ?? archive.first { Self.normalizePath($0.path).precomposedStringWithCanonicalMapping.lowercased() == lowered }
-
         guard let entry else { return nil }
+        return (entry, normalized)
+    }
+
+    private func readEntryData(path: String, in archive: Archive) throws -> Data? {
+        var noBudget: DecompressionBudget?
+        return try readEntryDataImpl(path: path, in: archive, budget: &noBudget)
+    }
+
+    private func readEntryData(
+        path: String,
+        in archive: Archive,
+        budget: inout DecompressionBudget
+    ) throws -> Data? {
+        var optionalBudget: DecompressionBudget? = budget
+        defer {
+            if let updated = optionalBudget {
+                budget = updated
+            }
+        }
+        return try readEntryDataImpl(path: path, in: archive, budget: &optionalBudget)
+    }
+
+    private func readEntryDataImpl(
+        path: String,
+        in archive: Archive,
+        budget: inout DecompressionBudget?
+    ) throws -> Data? {
+        try Task.checkCancellation()
+        guard let found = findEntry(path: path, in: archive) else { return nil }
+        let entry = found.entry
+        let normalized = found.normalizedPath
+
+        let entryLimit = maxEntryBytes
+        if entry.uncompressedSize > UInt64(entryLimit) {
+            throw EPUBError.entryTooLarge(path: normalized, limitBytes: entryLimit)
+        }
+        if let activeBudget = budget, entry.uncompressedSize > UInt64(activeBudget.remaining) {
+            throw EPUBError.archiveBudgetExceeded(limitBytes: activeBudget.limit)
+        }
+
+        let safeHeaderSize = min(entry.uncompressedSize, UInt64(entryLimit))
+        let reserveCount = Int(min(safeHeaderSize, UInt64(Self.maxInitialReserveCapacity)))
         var buffer = Data()
-        buffer.reserveCapacity(Int(entry.uncompressedSize))
+        buffer.reserveCapacity(reserveCount)
+
         _ = try archive.extract(entry) { chunk in
+            try Task.checkCancellation()
+            if chunk.count > entryLimit - buffer.count {
+                throw EPUBError.entryTooLarge(path: normalized, limitBytes: entryLimit)
+            }
+            if let activeBudget = budget {
+                if chunk.count > activeBudget.remaining {
+                    throw EPUBError.archiveBudgetExceeded(limitBytes: activeBudget.limit)
+                }
+                budget?.remaining = activeBudget.remaining - chunk.count
+            }
             buffer.append(chunk)
         }
         return buffer
     }
 
-    private func readContainerOPFPath(from archive: Archive) throws -> String {
-        guard let data = try readEntryData(path: "META-INF/container.xml", in: archive) else {
+    private func readContainerOPFPath(
+        from archive: Archive,
+        budget: inout DecompressionBudget
+    ) throws -> String {
+        guard let data = try readEntryData(path: "META-INF/container.xml", in: archive, budget: &budget) else {
             throw EPUBError.missingContainer
         }
         let delegate = ContainerXMLDelegate()
@@ -259,34 +454,68 @@ public struct EPUBParser: Sendable {
     private func buildTOC(
         from opf: ParsedOPF,
         in archive: Archive,
-        firstHeadingByChapter: [Int: String]
-    ) -> [TOCEntry] {
+        firstHeadingByChapter: [Int: String],
+        budget: inout DecompressionBudget
+    ) throws -> [TOCEntry] {
+        try Task.checkCancellation()
         var chapterIndexByPath: [String: Int] = [:]
         for (index, path) in opf.spinePaths.enumerated() {
             chapterIndexByPath[Self.normalizePath(path)] = index
         }
 
-        if let navPath = opf.navPath,
-           let navData = try? readEntryData(path: navPath, in: archive) {
-            let entries = parseNavTOC(
-                data: navData,
-                navBaseDirectory: parentDirectory(of: navPath),
-                chapterIndexByPath: chapterIndexByPath
-            )
-            if !entries.isEmpty {
-                return entries
+        if let navPath = opf.navPath {
+            let navData: Data?
+            do {
+                navData = try readEntryData(path: navPath, in: archive, budget: &budget)
+            } catch let error as CancellationError {
+                throw error
+            } catch let error as EPUBError {
+                switch error {
+                case .entryTooLarge, .archiveBudgetExceeded:
+                    throw error
+                default:
+                    navData = nil
+                }
+            } catch {
+                navData = nil
+            }
+            if let navData {
+                let entries = parseNavTOC(
+                    data: navData,
+                    navBaseDirectory: parentDirectory(of: navPath),
+                    chapterIndexByPath: chapterIndexByPath
+                )
+                if !entries.isEmpty {
+                    return entries
+                }
             }
         }
 
-        if let ncxPath = opf.ncxPath,
-           let ncxData = try? readEntryData(path: ncxPath, in: archive) {
-            let entries = parseNCXTOC(
-                data: ncxData,
-                ncxBaseDirectory: parentDirectory(of: ncxPath),
-                chapterIndexByPath: chapterIndexByPath
-            )
-            if !entries.isEmpty {
-                return entries
+        if let ncxPath = opf.ncxPath {
+            let ncxData: Data?
+            do {
+                ncxData = try readEntryData(path: ncxPath, in: archive, budget: &budget)
+            } catch let error as CancellationError {
+                throw error
+            } catch let error as EPUBError {
+                switch error {
+                case .entryTooLarge, .archiveBudgetExceeded:
+                    throw error
+                default:
+                    ncxData = nil
+                }
+            } catch {
+                ncxData = nil
+            }
+            if let ncxData {
+                let entries = parseNCXTOC(
+                    data: ncxData,
+                    ncxBaseDirectory: parentDirectory(of: ncxPath),
+                    chapterIndexByPath: chapterIndexByPath
+                )
+                if !entries.isEmpty {
+                    return entries
+                }
             }
         }
 
@@ -345,9 +574,15 @@ public struct EPUBParser: Sendable {
     static func decodeHTMLData(_ data: Data) -> String {
         guard !data.isEmpty else { return "" }
 
-        // Detect BOM before sniffing declared encoding.
+        // 1. Detect BOM first (UTF-32 before UTF-16 because UTF-32LE shares the FF FE prefix).
         if data.starts(with: [0xEF, 0xBB, 0xBF]) {
             return String(decoding: data.dropFirst(3), as: UTF8.self)
+        }
+        if data.starts(with: [0x00, 0x00, 0xFE, 0xFF]) {
+            return String(data: data.dropFirst(4), encoding: .utf32BigEndian) ?? String(decoding: data, as: UTF8.self)
+        }
+        if data.starts(with: [0xFF, 0xFE, 0x00, 0x00]) {
+            return String(data: data.dropFirst(4), encoding: .utf32LittleEndian) ?? String(decoding: data, as: UTF8.self)
         }
         if data.starts(with: [0xFF, 0xFE]) {
             return String(data: data.dropFirst(2), encoding: .utf16LittleEndian) ?? String(decoding: data, as: UTF8.self)
@@ -356,17 +591,25 @@ public struct EPUBParser: Sendable {
             return String(data: data.dropFirst(2), encoding: .utf16BigEndian) ?? String(decoding: data, as: UTF8.self)
         }
 
-        if let utf8 = String(data: data, encoding: .utf8) {
-            return utf8
+        // 2. Detect BOM-less UTF-16LE/BE via NUL-interleaved bytes before UTF-8/ASCII probing.
+        if let utf16Encoding = detectBOMlessUTF16(in: data),
+           let decoded = String(data: data, encoding: utf16Encoding) {
+            return decoded
         }
 
-        // Sniff declared XML/HTML charset from the ASCII header prefix.
-        let headerPrefix = String(decoding: data.prefix(2048), as: UTF8.self).lowercased()
-        if let declared = sniffDeclaredEncoding(in: headerPrefix),
+        // 3. Sniff declared XML/HTML charset using an ASCII-preserving ISO-Latin-1 header probe.
+        if let headerPrefix = String(data: data.prefix(2048), encoding: .isoLatin1)?.lowercased(),
+           let declared = sniffDeclaredEncoding(in: headerPrefix),
            let decoded = String(data: data, encoding: declared) {
             return decoded
         }
 
+        // 4. Try UTF-8.
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+
+        // 5. Fallback legacy encodings.
         let gb18030 = String.Encoding(
             rawValue: CFStringConvertEncodingToNSStringEncoding(
                 CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
@@ -379,6 +622,54 @@ public struct EPUBParser: Sendable {
         }
 
         return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func detectBOMlessUTF16(in data: Data) -> String.Encoding? {
+        guard data.count >= 4, data.count % 2 == 0 else { return nil }
+        let sampleLength = min(data.count, 512) & ~1
+        let bytes = Array(data.prefix(sampleLength))
+
+        // Skip leading UTF-16LE/BE ASCII whitespace pairs to inspect the first markup byte.
+        var offset = 0
+        while offset + 1 < bytes.count {
+            let b0 = bytes[offset]
+            let b1 = bytes[offset + 1]
+            let isLEWhitespace = b1 == 0x00 && (b0 == 0x20 || b0 == 0x09 || b0 == 0x0A || b0 == 0x0D)
+            let isBEWhitespace = b0 == 0x00 && (b1 == 0x20 || b1 == 0x09 || b1 == 0x0A || b1 == 0x0D)
+            if isLEWhitespace || isBEWhitespace {
+                offset += 2
+            } else {
+                break
+            }
+        }
+        if offset + 1 < bytes.count {
+            if bytes[offset] == 0x3C && bytes[offset + 1] == 0x00 {
+                return .utf16LittleEndian
+            }
+            if bytes[offset] == 0x00 && bytes[offset + 1] == 0x3C {
+                return .utf16BigEndian
+            }
+        }
+
+        var evenZeros = 0
+        var oddZeros = 0
+        var i = 0
+        while i + 1 < bytes.count {
+            if bytes[i] == 0x00 && bytes[i + 1] != 0x00 {
+                evenZeros += 1
+            } else if bytes[i + 1] == 0x00 && bytes[i] != 0x00 {
+                oddZeros += 1
+            }
+            i += 2
+        }
+
+        if oddZeros >= 2 && oddZeros >= evenZeros * 3 {
+            return .utf16LittleEndian
+        }
+        if evenZeros >= 2 && evenZeros >= oddZeros * 3 {
+            return .utf16BigEndian
+        }
+        return nil
     }
 
     private static func sniffDeclaredEncoding(in lowercaseHeader: String) -> String.Encoding? {
@@ -433,67 +724,95 @@ public struct EPUBParser: Sendable {
         }
     }
 
+    private static let namedEntityTable: [String: String] = [
+        "nbsp": " ",
+        "emsp": " ",
+        "ensp": " ",
+        "thinsp": " ",
+        "amp": "&",
+        "lt": "<",
+        "gt": ">",
+        "quot": "\"",
+        "apos": "'",
+        "mdash": "—",
+        "ndash": "–",
+        "hellip": "…",
+        "ldquo": "“",
+        "rdquo": "”",
+        "lsquo": "‘",
+        "rsquo": "’",
+        "copy": "©",
+        "middot": "·",
+    ]
+
     static func decodeHTMLEntities(_ text: String) -> String {
         guard text.contains("&") else { return text }
 
-        let namedEntities: [String: String] = [
-            "&nbsp;": " ",
-            "&emsp;": " ",
-            "&ensp;": " ",
-            "&thinsp;": " ",
-            "&amp;": "&",
-            "&lt;": "<",
-            "&gt;": ">",
-            "&quot;": "\"",
-            "&apos;": "'",
-            "&#39;": "'",
-            "&mdash;": "—",
-            "&ndash;": "–",
-            "&hellip;": "…",
-            "&ldquo;": "“",
-            "&rdquo;": "”",
-            "&lsquo;": "‘",
-            "&rsquo;": "’",
-            "&copy;": "©",
-            "&middot;": "·",
-        ]
+        var result = ""
+        result.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        let end = text.endIndex
 
-        var result = text
-        for (entity, replacement) in namedEntities where result.contains(entity) {
-            result = result.replacingOccurrences(of: entity, with: replacement)
-        }
-
-        // Decode decimal numeric references: &#123;
-        if let decimalRegex = try? NSRegularExpression(pattern: "&#(\\d+);") {
-            let ns = result as NSString
-            let matches = decimalRegex.matches(in: result, range: NSRange(location: 0, length: ns.length))
-            var mutable = result
-            for match in matches.reversed() {
-                let codeString = ns.substring(with: match.range(at: 1))
-                if let code = UInt32(codeString), let scalar = Unicode.Scalar(code),
-                   let swiftRange = Range(match.range, in: mutable) {
-                    mutable.replaceSubrange(swiftRange, with: String(scalar))
-                }
+        while cursor < end {
+            guard let ampIndex = text[cursor..<end].firstIndex(of: "&") else {
+                result.append(contentsOf: text[cursor..<end])
+                break
             }
-            result = mutable
-        }
 
-        // Decode hex numeric references: &#x1F600;
-        if let hexRegex = try? NSRegularExpression(pattern: "(?i)&#x([0-9a-f]+);") {
-            let ns = result as NSString
-            let matches = hexRegex.matches(in: result, range: NSRange(location: 0, length: ns.length))
-            var mutable = result
-            for match in matches.reversed() {
-                let hexString = ns.substring(with: match.range(at: 1))
-                if let code = UInt32(hexString, radix: 16), let scalar = Unicode.Scalar(code),
-                   let swiftRange = Range(match.range, in: mutable) {
-                    mutable.replaceSubrange(swiftRange, with: String(scalar))
+            result.append(contentsOf: text[cursor..<ampIndex])
+            let bodyStart = text.index(after: ampIndex)
+
+            var scan = bodyStart
+            var semiIndex: String.Index?
+            var steps = 0
+            while scan < end && steps < 16 {
+                let ch = text[scan]
+                if ch == ";" {
+                    semiIndex = scan
+                    break
                 }
+                if ch == "&" || ch == "<" || ch.isWhitespace {
+                    break
+                }
+                scan = text.index(after: scan)
+                steps += 1
             }
-            result = mutable
+
+            if let semiIndex,
+               bodyStart < semiIndex,
+               let decoded = decodeEntityBody(text[bodyStart..<semiIndex]) {
+                result.append(decoded)
+                cursor = text.index(after: semiIndex)
+            } else {
+                result.append("&")
+                cursor = bodyStart
+            }
         }
 
         return result
+    }
+
+    private static func decodeEntityBody(_ body: Substring) -> String? {
+        if body.hasPrefix("#") {
+            let numeric = body.dropFirst()
+            guard !numeric.isEmpty else { return nil }
+            let codePoint: UInt32?
+            if numeric.hasPrefix("x") || numeric.hasPrefix("X") {
+                let hex = numeric.dropFirst()
+                guard !hex.isEmpty, hex.allSatisfy(\.isHexDigit) else { return nil }
+                codePoint = UInt32(hex, radix: 16)
+            } else {
+                guard numeric.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+                codePoint = UInt32(numeric, radix: 10)
+            }
+            guard let codePoint, codePoint != 0, let scalar = Unicode.Scalar(codePoint) else {
+                return nil
+            }
+            return String(scalar)
+        }
+
+        let key = String(body)
+        return namedEntityTable[key] ?? namedEntityTable[key.lowercased()]
     }
 
     private enum HTMLBlockExtractor {
