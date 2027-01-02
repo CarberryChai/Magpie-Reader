@@ -6,23 +6,35 @@ import AppKit
 import UIKit
 #endif
 
-private enum PageTurnDirection {
-    case forward
-    case backward
-}
-
 private struct ActivePageSelection: Equatable {
     let sliceID: String
     let context: TextSelectionContext
     let anchorRect: CGRect
 }
 
-private struct FlipTransitionState: Equatable {
-    let basePage: ReaderPage
-    let turningPage: ReaderPage
-    let direction: PageTurnDirection
-    let targetChapterIndex: Int
-    let targetPageIndex: Int
+@Observable
+@MainActor
+private final class PageCurlCoordinator {
+    var stateMachine = PageCurlStateMachine()
+    var isCurlActive = false
+    var pendingTargets: [Int: (chapter: ChapterContent, pages: [ReaderPage])] = [:]
+    var activeGeneration: UInt64 = 0
+    var activeDragLocked = false
+    var dragRejected = false
+
+    let renderer = PageCurlMetalRenderer()
+    let texturePool = PageTexturePool()
+    let boundaryPreloader = ChapterBoundaryPreloader()
+
+    func reset() {
+        stateMachine.reset()
+        renderer.isActive = false
+        renderer.resetTiming()
+        isCurlActive = false
+        pendingTargets.removeAll()
+        activeDragLocked = false
+        dragRejected = false
+    }
 }
 
 #if os(iOS)
@@ -48,6 +60,8 @@ struct ReaderView: View {
     @Environment(ModelRegistryStore.self) private var models
     @Environment(PlaybackController.self) private var playback
     @Environment(ReaderAppearanceStore.self) private var appearanceStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     @State private var currentChapterIndex = 0
     @State private var chapter: ChapterContent?
@@ -55,14 +69,14 @@ struct ReaderView: View {
     @State private var currentPageIndex = 0
     @State private var textAreaSize: CGSize = CGSize(width: 560, height: 520)
     @State private var surfaceWidth: CGFloat = 560
+    @State private var stageSize: CGSize = CGSize(width: 560, height: 600)
 
-    @State private var flipState: FlipTransitionState?
-    @State private var flipProgress: Double = 0
-    @State private var isAnimatingFlip = false
+    @State private var curlCoordinator = PageCurlCoordinator()
     @State private var isLoadingCrossChapter = false
     @State private var chapterLoadGeneration: UInt64 = 0
     @State private var chapterLoadTask: Task<Void, Never>?
     @State private var repaginateTask: Task<Void, Never>?
+    @State private var prewarmTask: Task<Void, Never>?
     @State private var pendingRepaginateAnchor: PageAnchor?
 
     @State private var loadError: String?
@@ -255,11 +269,14 @@ struct ReaderView: View {
             }
             scheduleChapterLoad(chapterIndex: currentChapterIndex, initialAnchor: initialAnchor)
         }
-        #if os(iOS)
         .onAppear {
+            configureCurlCallbacks()
+            #if os(iOS)
             isReaderVisible = true
             updateIdleTimer()
+            #endif
         }
+        #if os(iOS)
         .onChange(of: scenePhase) { _, _ in
             updateIdleTimer()
         }
@@ -273,8 +290,13 @@ struct ReaderView: View {
             chapterLoadTask = nil
             repaginateTask?.cancel()
             repaginateTask = nil
+            prewarmTask?.cancel()
+            prewarmTask = nil
             pendingRepaginateAnchor = nil
             isLoadingCrossChapter = false
+            curlCoordinator.boundaryPreloader.cancel()
+            curlCoordinator.reset()
+            curlCoordinator.texturePool.clear()
             appearanceStore.flushPendingSave()
             Task {
                 await library.flushPendingSaves()
@@ -285,7 +307,15 @@ struct ReaderView: View {
                 || oldValue.lineHeightMultiple != newValue.lineHeightMultiple
                 || oldValue.fontDesign != newValue.fontDesign
                 || oldValue.measure != newValue.measure
-            guard layoutChanged else { return }
+            if oldValue.themeID != newValue.themeID || layoutChanged {
+                curlCoordinator.texturePool.clear()
+            }
+            guard layoutChanged else {
+                if oldValue.themeID != newValue.themeID {
+                    scheduleBoundaryPreloadAndWarmup()
+                }
+                return
+            }
             clearSelection()
             scheduleDebouncedRepaginate()
         }
@@ -350,7 +380,7 @@ struct ReaderView: View {
                     // Place left/right screen-edge tap zones behind page content so
                     // text near the left/right edges stays selectable while margin
                     // and empty-area taps still turn pages.
-                    if activeSelection == nil && flipState == nil {
+                    if activeSelection == nil && !curlCoordinator.isCurlActive {
                         edgeNavigationOverlay
                     }
                     #endif
@@ -358,15 +388,32 @@ struct ReaderView: View {
                     // Measure the exact inner reading area for CoreText pagination.
                     pageContentContainer
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .onGeometryChange(for: CGFloat.self) { proxy in
-                            proxy.size.width
-                        } action: { newWidth in
-                            viewportWidth = newWidth
+                        .opacity(curlCoordinator.isCurlActive ? 0 : 1)
+                        .allowsHitTesting(!curlCoordinator.isCurlActive)
+                        .onGeometryChange(for: CGSize.self) { proxy in
+                            proxy.size
+                        } action: { newSize in
+                            if abs(newSize.width - stageSize.width) > 0.5 || abs(newSize.height - stageSize.height) > 0.5 {
+                                stageSize = newSize
+                                viewportWidth = newSize.width
+                                curlCoordinator.texturePool.clear()
+                                scheduleBoundaryPreloadAndWarmup()
+                            }
                         }
+
+                    if curlCoordinator.renderer.isReady {
+                        PageCurlMetalView(
+                            renderer: curlCoordinator.renderer,
+                            isActive: curlCoordinator.isCurlActive
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                        .opacity(curlCoordinator.isCurlActive ? 1 : 0)
+                    }
                 }
                 .coordinateSpace(name: "readerStage")
                 #if os(iOS)
-                .gesture(readerSwipeGesture)
+                .gesture(readerCurlDragGesture)
                 #endif
             }
         } else {
@@ -388,49 +435,13 @@ struct ReaderView: View {
 
         return VStack(spacing: 0) {
             ZStack {
-                let basePage = flipState?.basePage ?? currentPage
-                if let basePage {
-                    renderPageSurface(basePage, interactive: true)
-                        .id(basePage.id)
-                        .allowsHitTesting(flipState == nil)
+                if let currentPage {
+                    renderPageSurface(currentPage, interactive: true)
+                        .id(currentPage.id)
+                        .allowsHitTesting(!curlCoordinator.isCurlActive)
                 }
 
-                if let flip = flipState {
-                    // Rotating book page anchored on the left spine edge.
-                    let angle: Double = flip.direction == .forward
-                        ? -90.0 * flipProgress
-                        : -90.0 * (1.0 - flipProgress)
-                    let foldOpacity: Double = flip.direction == .forward
-                        ? 0.24 * flipProgress
-                        : 0.24 * (1.0 - flipProgress)
-
-                    renderPageSurface(flip.turningPage, interactive: false)
-                        .id("turning:\(flip.turningPage.id)")
-                        .allowsHitTesting(false)
-                        .overlay(
-                            LinearGradient(
-                                colors: [Color.clear, Color.black.opacity(foldOpacity)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                            .allowsHitTesting(false)
-                        )
-                        .shadow(
-                            color: theme.spineShadow.opacity(0.6 + 0.4 * (1.0 - abs(flipProgress - 0.5) * 2)),
-                            radius: 16,
-                            x: 10,
-                            y: 0
-                        )
-                        .rotation3DEffect(
-                            .degrees(angle),
-                            axis: (x: 0, y: 1, z: 0),
-                            anchor: .leading,
-                            perspective: 0.42
-                        )
-                        .opacity(flip.direction == .forward ? max(0, 1.0 - max(0, flipProgress - 0.85) * 6.5) : 1.0)
-                }
-
-                if let selection = activeSelection, flipState == nil {
+                if let selection = activeSelection, !curlCoordinator.isCurlActive {
                     let barWidth: CGFloat = 264
                     let halfWidth = barWidth / 2
                     let maxX = max(halfWidth + 8, textAreaSize.width - halfWidth - 8)
@@ -709,7 +720,7 @@ struct ReaderView: View {
     }
 
     private func handleUnhandledPageTap(at stagePoint: CGPoint) {
-        guard activeSelection == nil, flipState == nil, viewportWidth > 0 else { return }
+        guard activeSelection == nil, !curlCoordinator.isCurlActive, viewportWidth > 0 else { return }
         let edgeWidth = Self.tapEdgeWidth(for: viewportWidth)
         if stagePoint.x < edgeWidth {
             turnPageBackward()
@@ -720,18 +731,79 @@ struct ReaderView: View {
         }
     }
 
-    private var readerSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 24, coordinateSpace: .local)
-            .onEnded { value in
-                let horizontal = value.translation.width
-                let vertical = value.translation.height
-
-                guard abs(horizontal) > max(42, abs(vertical) * 1.4) else { return }
-                if horizontal < 0 {
-                    turnPageForward()
-                } else {
-                    turnPageBackward()
+    private var readerCurlDragGesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .named("readerStage"))
+            .onChanged { value in
+                guard activeSelection == nil,
+                      !isTOCPresented,
+                      !isAppearancePresented,
+                      !isLoadingCrossChapter,
+                      stageSize.width > 1,
+                      stageSize.height > 1 else {
+                    return
                 }
+
+                if reduceMotion {
+                    return
+                }
+
+                if !curlCoordinator.activeDragLocked {
+                    if curlCoordinator.dragRejected { return }
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    guard abs(dx) >= 12 else { return }
+                    guard abs(dx) > abs(dy) * 1.15 else {
+                        curlCoordinator.dragRejected = true
+                        return
+                    }
+
+                    let normLocation = SIMD2<Double>(
+                        Double(value.location.x / stageSize.width),
+                        Double(value.location.y / stageSize.height)
+                    )
+
+                    // Recapture in-flight settling curl seamlessly if user grabs mid-turn.
+                    if curlCoordinator.stateMachine.interruptSettlingWithDrag(at: normLocation) {
+                        curlCoordinator.activeDragLocked = true
+                        curlCoordinator.stateMachine.updateDrag(to: normLocation)
+                        return
+                    }
+
+                    let direction: PageTurnDirection = dx < 0 ? .forward : .backward
+                    let grabPoint = SIMD2<Double>(
+                        Double(value.startLocation.x / stageSize.width),
+                        Double(value.startLocation.y / stageSize.height)
+                    )
+                    if beginInteractiveCurl(direction: direction, grabPoint: grabPoint) {
+                        curlCoordinator.activeDragLocked = true
+                        curlCoordinator.stateMachine.updateDrag(to: normLocation)
+                    } else {
+                        curlCoordinator.dragRejected = true
+                    }
+                    return
+                }
+
+                let normLocation = SIMD2<Double>(
+                    Double(value.location.x / stageSize.width),
+                    Double(value.location.y / stageSize.height)
+                )
+                curlCoordinator.stateMachine.updateDrag(to: normLocation)
+            }
+            .onEnded { value in
+                defer {
+                    curlCoordinator.activeDragLocked = false
+                    curlCoordinator.dragRejected = false
+                }
+                if reduceMotion {
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    guard abs(dx) > max(42, abs(dy) * 1.4) else { return }
+                    if dx < 0 { turnPageForward() } else { turnPageBackward() }
+                    return
+                }
+                guard curlCoordinator.isCurlActive else { return }
+                let normVelocity = Double(value.velocity.width) / max(Double(stageSize.width), 1.0)
+                curlCoordinator.stateMachine.endDrag(horizontalVelocityNormalized: normVelocity)
             }
     }
     #endif
@@ -751,10 +823,375 @@ struct ReaderView: View {
     }
     #endif
 
-    // MARK: - Page turning & animation
+    // MARK: - Page turning, Metal curl & preloading
+
+    private func configureCurlCallbacks() {
+        curlCoordinator.renderer.onFrameStep = { [curlCoordinator] dt, aspect in
+            curlCoordinator.stateMachine.step(dt: dt, aspect: aspect, config: .crispThinPaper)
+        }
+        curlCoordinator.renderer.onFinished = { outcome, session in
+            finalizeCurl(outcome: outcome, session: session)
+        }
+    }
+
+    private func syncRendererTheme() {
+        curlCoordinator.renderer.isDarkTheme = theme.isDark
+        curlCoordinator.renderer.paperColor = theme.paperColorSIMD
+    }
+
+    private func pageSnapshotKey(for page: ReaderPage, chapterTitle: String) -> PageTextureKey {
+        let scale = max(1, displayScale)
+        let pxW = max(1, Int((stageSize.width * scale).rounded()))
+        let pxH = max(1, Int((stageSize.height * scale).rounded()))
+        let activeKey: String
+        if playback.activeBookID == bookID,
+           let pos = playback.activePosition,
+           pos.chapterIndex == page.chapterIndex {
+            let range = playback.activeSentenceRange.map { "\($0.lowerBound)-\($0.upperBound)" } ?? ""
+            activeKey = "\(pos.paragraphIndex):\(range)"
+        } else {
+            activeKey = "none"
+        }
+        let layoutSig = "\(appearance.fontSize)-\(appearance.lineHeightMultiple)-\(appearance.fontDesign.rawValue)-\(appearance.measure.rawValue)-\(Int(surfaceWidth.rounded()))-\(chapterTitle.hashValue)"
+        return PageTextureKey(
+            pageID: page.id,
+            pixelWidth: pxW,
+            pixelHeight: pxH,
+            themeID: appearance.themeID,
+            activeSentenceKey: activeKey,
+            layoutSignature: layoutSig
+        )
+    }
+
+    private func snapshotTexture(for page: ReaderPage, chapterTitle: String, pageCount: Int) -> MTLTexture? {
+        guard stageSize.width > 10, stageSize.height > 10 else { return nil }
+        let key = pageSnapshotKey(for: page, chapterTitle: chapterTitle)
+        let horizontalPadding: CGFloat = 28
+        let topPadding: CGFloat = 18
+        #if os(iOS)
+        let bottomPadding: CGFloat = 18
+        let showFooter = !isChromeVisible
+        #else
+        let bottomPadding: CGFloat = isChromeVisible ? 104 : 18
+        let showFooter = true
+        #endif
+        let effectiveWidth = max(120, surfaceWidth)
+        let isImageOnlyPage = !page.items.isEmpty && page.items.allSatisfy {
+            if case .image = $0 { return true }
+            return false
+        }
+
+        return curlCoordinator.texturePool.texture(
+            for: key,
+            logicalSize: stageSize,
+            scale: displayScale
+        ) {
+            ZStack {
+                PaperBackgroundView(theme: theme)
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: layoutMetrics.paragraphSpacing) {
+                        if isImageOnlyPage {
+                            Spacer(minLength: 0)
+                        }
+                        ForEach(page.items) { item in
+                            switch item {
+                            case .text(let slice):
+                                let isActiveParagraph = playback.activeBookID == bookID
+                                    && playback.activePosition?.chapterIndex == slice.chapterIndex
+                                    && playback.activePosition?.paragraphIndex == slice.paragraphIndex
+                                let activeRange = isActiveParagraph ? playback.activeSentenceRange : nil
+                                SliceRowView(
+                                    slice: slice,
+                                    appearance: appearance,
+                                    theme: theme,
+                                    isActive: isActiveParagraph,
+                                    activeSentenceRange: activeRange,
+                                    width: effectiveWidth
+                                )
+                            case .image(let imageSlice):
+                                ChapterImageSliceView(bookID: bookID, slice: imageSlice)
+                                    .environment(library)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(
+                        maxWidth: CGFloat(appearance.maxContentWidth),
+                        maxHeight: .infinity,
+                        alignment: isImageOnlyPage ? .center : .topLeading
+                    )
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.top, topPadding)
+                    .padding(.bottom, 8)
+
+                    HStack {
+                        Text(chapterTitle)
+                            .lineLimit(1)
+                        Spacer()
+                        if pageCount > 0 {
+                            Text("Page \(min(page.pageIndex + 1, pageCount)) of \(pageCount)")
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(theme.secondaryInk)
+                    .frame(maxWidth: CGFloat(appearance.maxContentWidth))
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.bottom, bottomPadding)
+                    .opacity(showFooter ? 1 : 0)
+                }
+            }
+        }
+    }
+
+    private func scheduleBoundaryPreloadAndWarmup() {
+        guard let book, stageSize.width > 10, stageSize.height > 10 else { return }
+        let key = ChapterBoundaryCacheKey(
+            bookID: bookID,
+            chapterIndex: currentChapterIndex,
+            pageSize: textAreaSize,
+            appearance: appearance
+        )
+        let targetBookID = bookID
+        let lib = library
+        curlCoordinator.boundaryPreloader.update(
+            key: key,
+            totalChapters: book.totalChapters,
+            pageSize: textAreaSize,
+            appearance: appearance
+        ) { idx in
+            try await lib.loadChapter(bookID: targetBookID, chapterIndex: idx)
+        }
+
+        prewarmTask?.cancel()
+        prewarmTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, !curlCoordinator.isCurlActive else { return }
+            guard let chapter, let currentPage else { return }
+            _ = snapshotTexture(for: currentPage, chapterTitle: chapter.title, pageCount: pages.count)
+            if currentPageIndex + 1 < pages.count {
+                _ = snapshotTexture(for: pages[currentPageIndex + 1], chapterTitle: chapter.title, pageCount: pages.count)
+            }
+        }
+    }
+
+    private func resolveTurnTarget(direction: PageTurnDirection) -> (
+        basePage: ReaderPage,
+        turningPage: ReaderPage,
+        targetChapterIndex: Int,
+        targetPageIndex: Int,
+        chapterMeta: (chapter: ChapterContent, pages: [ReaderPage])?
+    )? {
+        guard let fromPage = currentPage, chapter != nil else { return nil }
+        switch direction {
+        case .forward:
+            if currentPageIndex + 1 < pages.count {
+                let nextIndex = currentPageIndex + 1
+                let toPage = pages[nextIndex]
+                return (toPage, fromPage, currentChapterIndex, nextIndex, nil)
+            }
+            if let next = curlCoordinator.boundaryPreloader.boundary(for: .forward),
+               let first = next.pages.first {
+                return (first, fromPage, next.chapter.index, 0, (next.chapter, next.pages))
+            }
+            return nil
+        case .backward:
+            if currentPageIndex > 0 {
+                let prevIndex = currentPageIndex - 1
+                let toPage = pages[prevIndex]
+                return (fromPage, toPage, currentChapterIndex, prevIndex, nil)
+            }
+            if let prev = curlCoordinator.boundaryPreloader.boundary(for: .backward),
+               let last = prev.pages.last {
+                return (fromPage, last, prev.chapter.index, prev.pages.count - 1, (prev.chapter, prev.pages))
+            }
+            return nil
+        }
+    }
+
+    private func beginInteractiveCurl(direction: PageTurnDirection, grabPoint: SIMD2<Double>) -> Bool {
+        guard curlCoordinator.renderer.isReady,
+              let chapter,
+              let target = resolveTurnTarget(direction: direction) else {
+            return false
+        }
+        clearSelection()
+        syncRendererTheme()
+
+        let currentTitle = chapter.title
+        let currentCount = pages.count
+        let targetTitle = target.chapterMeta?.chapter.title ?? currentTitle
+        let targetCount = target.chapterMeta?.pages.count ?? currentCount
+
+        let turningTitle = direction == .forward ? currentTitle : targetTitle
+        let turningCount = direction == .forward ? currentCount : targetCount
+        let baseTitle = direction == .forward ? targetTitle : currentTitle
+        let baseCount = direction == .forward ? targetCount : currentCount
+
+        guard let frontTex = snapshotTexture(for: target.turningPage, chapterTitle: turningTitle, pageCount: turningCount),
+              let backTex = snapshotTexture(for: target.basePage, chapterTitle: baseTitle, pageCount: baseCount) else {
+            return false
+        }
+
+        if let meta = target.chapterMeta {
+            curlCoordinator.pendingTargets[target.targetChapterIndex] = meta
+        }
+        curlCoordinator.activeGeneration = chapterLoadGeneration
+        curlCoordinator.renderer.frontTexture = frontTex
+        curlCoordinator.renderer.backTexture = backTex
+        curlCoordinator.renderer.resetTiming()
+        curlCoordinator.stateMachine.beginDrag(
+            direction: direction,
+            basePage: target.basePage,
+            turningPage: target.turningPage,
+            targetChapterIndex: target.targetChapterIndex,
+            targetPageIndex: target.targetPageIndex,
+            grabPoint: grabPoint
+        )
+        curlCoordinator.renderer.isActive = true
+        curlCoordinator.isCurlActive = true
+        return true
+    }
+
+    private func startSimulatedCurl(
+        direction: PageTurnDirection,
+        basePage: ReaderPage,
+        turningPage: ReaderPage,
+        targetChapterIndex: Int,
+        targetPageIndex: Int,
+        targetChapter: ChapterContent?,
+        targetPages: [ReaderPage],
+        generation: UInt64
+    ) {
+        clearSelection()
+
+        // Crossfade cleanly when user enables Reduce Motion or Metal is unavailable.
+        if reduceMotion || !curlCoordinator.renderer.isReady {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                commitPageSwap(
+                    targetChapter: targetChapter,
+                    targetPages: targetPages,
+                    targetChapterIndex: targetChapterIndex,
+                    targetPageIndex: targetPageIndex
+                )
+            }
+            return
+        }
+
+        // Flush any in-flight settling curl so rapid taps/key presses never lock out input.
+        if let displaced = curlCoordinator.stateMachine.triggerSimulatedTurn(
+            direction: direction,
+            basePage: basePage,
+            turningPage: turningPage,
+            targetChapterIndex: targetChapterIndex,
+            targetPageIndex: targetPageIndex,
+            cornerY: 0.78,
+            duration: PageCurlStyleConfig.crispThinPaper.simulatedTurnDuration
+        ) {
+            finalizeCurl(outcome: displaced.outcome, session: displaced.session, reactivate: false)
+        }
+
+        guard let currentChapter = chapter else {
+            curlCoordinator.reset()
+            return
+        }
+
+        let currentTitle = currentChapter.title
+        let currentCount = pages.count
+        let targetTitle = targetChapter?.title ?? currentTitle
+        let targetCount = targetPages.count
+
+        let turningTitle = direction == .forward ? currentTitle : targetTitle
+        let turningCount = direction == .forward ? currentCount : targetCount
+        let baseTitle = direction == .forward ? targetTitle : currentTitle
+        let baseCount = direction == .forward ? targetCount : currentCount
+
+        syncRendererTheme()
+        guard let frontTex = snapshotTexture(for: turningPage, chapterTitle: turningTitle, pageCount: turningCount),
+              let backTex = snapshotTexture(for: basePage, chapterTitle: baseTitle, pageCount: baseCount) else {
+            curlCoordinator.reset()
+            commitPageSwap(
+                targetChapter: targetChapter,
+                targetPages: targetPages,
+                targetChapterIndex: targetChapterIndex,
+                targetPageIndex: targetPageIndex
+            )
+            return
+        }
+
+        if let targetChapter {
+            curlCoordinator.pendingTargets[targetChapterIndex] = (targetChapter, targetPages)
+        }
+        curlCoordinator.activeGeneration = generation
+        curlCoordinator.renderer.frontTexture = frontTex
+        curlCoordinator.renderer.backTexture = backTex
+        curlCoordinator.renderer.resetTiming()
+        curlCoordinator.renderer.isActive = true
+        curlCoordinator.isCurlActive = true
+    }
+
+    private func finalizeCurl(outcome: PageCurlOutcome, session: PageCurlSession, reactivate: Bool = true) {
+        let generationMatches = curlCoordinator.activeGeneration == chapterLoadGeneration
+        let pendingMeta = curlCoordinator.pendingTargets.removeValue(forKey: session.targetChapterIndex)
+
+        if !reactivate {
+            if generationMatches && outcome == .commit {
+                commitPageSwap(
+                    targetChapter: pendingMeta?.chapter,
+                    targetPages: pendingMeta?.pages ?? pages,
+                    targetChapterIndex: session.targetChapterIndex,
+                    targetPageIndex: session.targetPageIndex
+                )
+            }
+            return
+        }
+
+        // Ignore stale async completion if a new curl already started on the same runloop turn.
+        guard !curlCoordinator.stateMachine.isActive else { return }
+
+        curlCoordinator.renderer.isActive = false
+        curlCoordinator.isCurlActive = false
+
+        if generationMatches && outcome == .commit {
+            commitPageSwap(
+                targetChapter: pendingMeta?.chapter,
+                targetPages: pendingMeta?.pages ?? pages,
+                targetChapterIndex: session.targetChapterIndex,
+                targetPageIndex: session.targetPageIndex
+            )
+        }
+        scheduleBoundaryPreloadAndWarmup()
+    }
+
+    private func commitPageSwap(
+        targetChapter: ChapterContent?,
+        targetPages: [ReaderPage],
+        targetChapterIndex: Int,
+        targetPageIndex: Int
+    ) {
+        if let targetChapter {
+            chapter = targetChapter
+            prewarmImages(for: targetChapter)
+        }
+        pages = targetPages
+        currentChapterIndex = targetChapterIndex
+        currentPageIndex = min(max(targetPageIndex, 0), max(0, targetPages.count - 1))
+
+        if let anchor = currentPage?.anchor {
+            library.updatePosition(
+                ReadingPosition(
+                    chapterIndex: currentChapterIndex,
+                    paragraphIndex: anchor.paragraphIndex,
+                    charOffset: anchor.charOffset,
+                    imageBlockIndex: anchor.imageBlockIndex
+                ),
+                for: bookID
+            )
+        }
+    }
 
     private func turnPageForward() {
-        guard !isAnimatingFlip, !isLoadingCrossChapter else { return }
+        guard !isLoadingCrossChapter else { return }
         guard let fromPage = currentPage else {
             moveChapter(by: 1, startAtEnd: false)
             return
@@ -762,16 +1199,26 @@ struct ReaderView: View {
         if currentPageIndex + 1 < pages.count {
             let nextIndex = currentPageIndex + 1
             let toPage = pages[nextIndex]
-            animateFlip(
-                FlipTransitionState(
-                    basePage: toPage,
-                    turningPage: fromPage,
-                    direction: .forward,
-                    targetChapterIndex: currentChapterIndex,
-                    targetPageIndex: nextIndex
-                ),
-                targetChapter: chapter,
+            startSimulatedCurl(
+                direction: .forward,
+                basePage: toPage,
+                turningPage: fromPage,
+                targetChapterIndex: currentChapterIndex,
+                targetPageIndex: nextIndex,
+                targetChapter: nil,
                 targetPages: pages,
+                generation: chapterLoadGeneration
+            )
+        } else if let next = curlCoordinator.boundaryPreloader.boundary(for: .forward),
+                  let first = next.pages.first {
+            startSimulatedCurl(
+                direction: .forward,
+                basePage: first,
+                turningPage: fromPage,
+                targetChapterIndex: next.chapter.index,
+                targetPageIndex: 0,
+                targetChapter: next.chapter,
+                targetPages: next.pages,
                 generation: chapterLoadGeneration
             )
         } else if currentChapterIndex + 1 < (book?.totalChapters ?? 0) {
@@ -780,7 +1227,7 @@ struct ReaderView: View {
     }
 
     private func turnPageBackward() {
-        guard !isAnimatingFlip, !isLoadingCrossChapter else { return }
+        guard !isLoadingCrossChapter else { return }
         guard let fromPage = currentPage else {
             moveChapter(by: -1, startAtEnd: true)
             return
@@ -788,16 +1235,26 @@ struct ReaderView: View {
         if currentPageIndex > 0 {
             let prevIndex = currentPageIndex - 1
             let toPage = pages[prevIndex]
-            animateFlip(
-                FlipTransitionState(
-                    basePage: fromPage,
-                    turningPage: toPage,
-                    direction: .backward,
-                    targetChapterIndex: currentChapterIndex,
-                    targetPageIndex: prevIndex
-                ),
-                targetChapter: chapter,
+            startSimulatedCurl(
+                direction: .backward,
+                basePage: fromPage,
+                turningPage: toPage,
+                targetChapterIndex: currentChapterIndex,
+                targetPageIndex: prevIndex,
+                targetChapter: nil,
                 targetPages: pages,
+                generation: chapterLoadGeneration
+            )
+        } else if let prev = curlCoordinator.boundaryPreloader.boundary(for: .backward),
+                  let last = prev.pages.last {
+            startSimulatedCurl(
+                direction: .backward,
+                basePage: fromPage,
+                turningPage: last,
+                targetChapterIndex: prev.chapter.index,
+                targetPageIndex: prev.pages.count - 1,
+                targetChapter: prev.chapter,
+                targetPages: prev.pages,
                 generation: chapterLoadGeneration
             )
         } else if currentChapterIndex > 0 {
@@ -868,68 +1325,17 @@ struct ReaderView: View {
             prewarmImages(for: nextChapter)
             let targetPageIndex = direction == .forward ? 0 : nextPages.count - 1
             let toPage = nextPages[targetPageIndex]
-            let transition = direction == .forward
-                ? FlipTransitionState(
-                    basePage: toPage,
-                    turningPage: fromPage,
-                    direction: .forward,
-                    targetChapterIndex: targetChapterIndex,
-                    targetPageIndex: targetPageIndex
-                )
-                : FlipTransitionState(
-                    basePage: fromPage,
-                    turningPage: toPage,
-                    direction: .backward,
-                    targetChapterIndex: targetChapterIndex,
-                    targetPageIndex: targetPageIndex
-                )
-
-            animateFlip(transition, targetChapter: nextChapter, targetPages: nextPages, generation: generation)
+            startSimulatedCurl(
+                direction: direction,
+                basePage: direction == .forward ? toPage : fromPage,
+                turningPage: direction == .forward ? fromPage : toPage,
+                targetChapterIndex: targetChapterIndex,
+                targetPageIndex: targetPageIndex,
+                targetChapter: nextChapter,
+                targetPages: nextPages,
+                generation: generation
+            )
             return
-        }
-    }
-
-    private func animateFlip(
-        _ transition: FlipTransitionState,
-        targetChapter: ChapterContent?,
-        targetPages: [ReaderPage],
-        generation: UInt64
-    ) {
-        clearSelection()
-        isAnimatingFlip = true
-        flipProgress = 0
-        flipState = transition
-
-        withAnimation(.easeInOut(duration: 0.34)) {
-            flipProgress = 1.0
-        } completion: {
-            guard chapterLoadGeneration == generation else {
-                flipState = nil
-                flipProgress = 0
-                isAnimatingFlip = false
-                return
-            }
-            if let targetChapter {
-                chapter = targetChapter
-            }
-            pages = targetPages
-            currentChapterIndex = transition.targetChapterIndex
-            currentPageIndex = transition.targetPageIndex
-            flipState = nil
-            flipProgress = 0
-            isAnimatingFlip = false
-
-            if let anchor = currentPage?.anchor {
-                library.updatePosition(
-                    ReadingPosition(
-                        chapterIndex: currentChapterIndex,
-                        paragraphIndex: anchor.paragraphIndex,
-                        charOffset: anchor.charOffset,
-                        imageBlockIndex: anchor.imageBlockIndex
-                    ),
-                    for: bookID
-                )
-            }
         }
     }
 
@@ -950,11 +1356,7 @@ struct ReaderView: View {
         let generation = chapterLoadGeneration
         currentChapterIndex = chapterIndex
         isLoadingCrossChapter = false
-        if flipState != nil || isAnimatingFlip {
-            flipState = nil
-            flipProgress = 0
-            isAnimatingFlip = false
-        }
+        curlCoordinator.reset()
 
         chapterLoadTask = Task {
             await performChapterLoad(
@@ -1047,6 +1449,7 @@ struct ReaderView: View {
             } else {
                 currentPageIndex = 0
             }
+            scheduleBoundaryPreloadAndWarmup()
         } catch {
             guard !(error is CancellationError), !Task.isCancelled, chapterLoadGeneration == generation else {
                 return
@@ -1107,6 +1510,8 @@ struct ReaderView: View {
         } else {
             currentPageIndex = min(currentPageIndex, max(0, newPages.count - 1))
         }
+        curlCoordinator.texturePool.clear()
+        scheduleBoundaryPreloadAndWarmup()
     }
 
     private func followPlayback(to position: ReadingPosition, sentenceRange: Range<Int>?) {
@@ -1119,18 +1524,16 @@ struct ReaderView: View {
         }
 
         let targetPage = ChapterPaginator.pageIndex(in: pages, containing: anchor)
-        if targetPage != currentPageIndex && !isAnimatingFlip && !isLoadingCrossChapter, let fromPage = currentPage {
+        if targetPage != currentPageIndex && !curlCoordinator.isCurlActive && !isLoadingCrossChapter, let fromPage = currentPage {
             let direction: PageTurnDirection = targetPage > currentPageIndex ? .forward : .backward
             let toPage = pages[targetPage]
-            animateFlip(
-                FlipTransitionState(
-                    basePage: direction == .forward ? toPage : fromPage,
-                    turningPage: direction == .forward ? fromPage : toPage,
-                    direction: direction,
-                    targetChapterIndex: currentChapterIndex,
-                    targetPageIndex: targetPage
-                ),
-                targetChapter: chapter,
+            startSimulatedCurl(
+                direction: direction,
+                basePage: direction == .forward ? toPage : fromPage,
+                turningPage: direction == .forward ? fromPage : toPage,
+                targetChapterIndex: currentChapterIndex,
+                targetPageIndex: targetPage,
+                targetChapter: nil,
                 targetPages: pages,
                 generation: chapterLoadGeneration
             )

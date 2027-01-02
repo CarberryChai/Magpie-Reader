@@ -11,6 +11,7 @@ struct ReaderThemeStyle {
     let chromeBorder: Color
     let accent: Color
     let spineShadow: Color
+    let paperColorSIMD: SIMD4<Float>
     let colorScheme: ColorScheme
     let grainOpacity: Double
     let isDark: Bool
@@ -28,6 +29,7 @@ struct ReaderThemeStyle {
                 chromeBorder: Color.black.opacity(0.08),
                 accent: Color(red: 0.18, green: 0.38, blue: 0.68),
                 spineShadow: Color.black.opacity(0.08),
+                paperColorSIMD: SIMD4<Float>(1.0, 1.0, 1.0, 1.0),
                 colorScheme: .light,
                 grainOpacity: 0,
                 isDark: false
@@ -43,6 +45,7 @@ struct ReaderThemeStyle {
                 chromeBorder: Color(red: 0.35, green: 0.27, blue: 0.18).opacity(0.14),
                 accent: Color(red: 0.56, green: 0.35, blue: 0.16),
                 spineShadow: Color(red: 0.28, green: 0.20, blue: 0.12).opacity(0.11),
+                paperColorSIMD: SIMD4<Float>(0.965, 0.937, 0.886, 1.0),
                 colorScheme: .light,
                 grainOpacity: 0.018,
                 isDark: false
@@ -58,6 +61,7 @@ struct ReaderThemeStyle {
                 chromeBorder: Color(red: 0.30, green: 0.23, blue: 0.16).opacity(0.16),
                 accent: Color(red: 0.52, green: 0.31, blue: 0.14),
                 spineShadow: Color(red: 0.24, green: 0.18, blue: 0.11).opacity(0.14),
+                paperColorSIMD: SIMD4<Float>(0.937, 0.906, 0.847, 1.0),
                 colorScheme: .light,
                 grainOpacity: 0.065,
                 isDark: false
@@ -73,6 +77,7 @@ struct ReaderThemeStyle {
                 chromeBorder: Color(red: 0.16, green: 0.28, blue: 0.18).opacity(0.14),
                 accent: Color(red: 0.20, green: 0.45, blue: 0.28),
                 spineShadow: Color(red: 0.12, green: 0.20, blue: 0.14).opacity(0.10),
+                paperColorSIMD: SIMD4<Float>(0.898, 0.925, 0.894, 1.0),
                 colorScheme: .light,
                 grainOpacity: 0.015,
                 isDark: false
@@ -88,6 +93,7 @@ struct ReaderThemeStyle {
                 chromeBorder: Color.white.opacity(0.10),
                 accent: Color(red: 0.85, green: 0.67, blue: 0.38),
                 spineShadow: Color.black.opacity(0.45),
+                paperColorSIMD: SIMD4<Float>(0.114, 0.118, 0.129, 1.0),
                 colorScheme: .dark,
                 grainOpacity: 0.025,
                 isDark: true
