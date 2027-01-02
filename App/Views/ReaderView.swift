@@ -75,11 +75,14 @@ struct ReaderView: View {
     @State private var activeSelection: ActivePageSelection?
     @State private var macDictionaryAction: (() -> Void)?
     #if os(iOS)
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var iosDictionaryTerm: IdentifiableLookupTerm?
     @State private var isReaderVisible = false
     @State private var idleTimerLeaseID = UUID()
     #endif
+
+    private static let chromeAnimation: Animation = .spring(duration: 0.34, bounce: 0.05)
 
     private let selectionChunker = SentenceChunker()
     private let selectionActions = TextSelectionActionRegistry.defaultActions()
@@ -125,8 +128,9 @@ struct ReaderView: View {
                 .ignoresSafeArea()
 
             readerStage
-
-            if let book, isChromeVisible {
+        }
+        .overlay(alignment: .bottom) {
+            if let book {
                 let resolvedModel = models.resolvedActiveModel().0
                 ReaderPlaybackBar(
                     bookID: bookID,
@@ -137,18 +141,24 @@ struct ReaderView: View {
                     bookProgress: book.progress,
                     theme: theme
                 )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .opacity(isChromeVisible ? 1 : 0)
+                .offset(y: isChromeVisible ? 0 : 36)
+                .scaleEffect(isChromeVisible ? 1 : 0.96, anchor: .bottom)
+                .allowsHitTesting(isChromeVisible)
+                .accessibilityHidden(!isChromeVisible)
+                .animation(Self.chromeAnimation, value: isChromeVisible)
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: effectiveChromeVisible)
         .preferredColorScheme(theme.colorScheme)
-        .navigationTitle(effectiveChromeVisible ? (chapter?.title ?? book?.title ?? String(localized: "Reader")) : "")
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(effectiveChromeVisible ? .visible : .hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .navigationBar)
         .statusBarHidden(!effectiveChromeVisible)
         .persistentSystemOverlays(effectiveChromeVisible ? .automatic : .hidden)
+        .overlay(alignment: .top) {
+            iosTopChromeBar
+        }
         #else
+        .navigationTitle(effectiveChromeVisible ? (chapter?.title ?? book?.title ?? String(localized: "Reader")) : "")
         .toolbar(effectiveChromeVisible ? .visible : .hidden, for: .windowToolbar)
         .background(
             CommandTapMonitor(
@@ -162,7 +172,6 @@ struct ReaderView: View {
                 }
             )
         )
-        #endif
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 Button {
@@ -187,12 +196,10 @@ struct ReaderView: View {
                 } label: {
                     Label("Appearance", systemImage: "textformat.size")
                 }
-                #if os(macOS)
                 .popover(isPresented: $isAppearancePresented, arrowEdge: .bottom) {
                     ReaderAppearancePopover()
                         .environment(appearanceStore)
                 }
-                #endif
 
                 Button {
                     moveChapter(by: 1, startAtEnd: false)
@@ -202,6 +209,7 @@ struct ReaderView: View {
                 .disabled((book?.totalChapters ?? 0) <= currentChapterIndex + 1)
             }
         }
+        #endif
         #if os(iOS)
         .sheet(item: $iosDictionaryTerm) { lookup in
             DictionaryLookupSheet(term: lookup.term)
@@ -372,7 +380,11 @@ struct ReaderView: View {
     private var pageContentContainer: some View {
         let horizontalPadding: CGFloat = 28
         let topPadding: CGFloat = 18
+        #if os(iOS)
+        let bottomPadding: CGFloat = 18
+        #else
         let bottomPadding: CGFloat = isChromeVisible ? 104 : 18
+        #endif
 
         return VStack(spacing: 0) {
             ZStack {
@@ -474,6 +486,10 @@ struct ReaderView: View {
             .frame(maxWidth: CGFloat(appearance.maxContentWidth))
             .padding(.horizontal, horizontalPadding)
             .padding(.bottom, bottomPadding)
+            #if os(iOS)
+            .opacity(isChromeVisible ? 0 : 1)
+            .animation(Self.chromeAnimation, value: isChromeVisible)
+            #endif
         }
     }
 
@@ -568,6 +584,102 @@ struct ReaderView: View {
     }
 
     #if os(iOS)
+    private var iosTopChromeBar: some View {
+        let canGoPrevious = currentChapterIndex > 0
+        let canGoNext = (book?.totalChapters ?? 0) > currentChapterIndex + 1
+
+        return HStack(spacing: 6) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.backward")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(theme.ink)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Bookshelf")
+
+            Text(chapter?.title ?? book?.title ?? String(localized: "Reader"))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(theme.ink)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                moveChapter(by: -1, startAtEnd: false)
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(canGoPrevious ? theme.ink : theme.secondaryInk.opacity(0.4))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canGoPrevious)
+            .accessibilityLabel("Previous Chapter")
+
+            Button {
+                isTOCPresented = true
+            } label: {
+                Image(systemName: "list.bullet")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(theme.ink)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Contents")
+            .popover(isPresented: $isTOCPresented) {
+                tocList
+                    .frame(minWidth: 260, minHeight: 280)
+            }
+
+            Button {
+                isAppearancePresented.toggle()
+            } label: {
+                Image(systemName: "textformat.size")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(theme.ink)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Appearance")
+
+            Button {
+                moveChapter(by: 1, startAtEnd: false)
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(canGoNext ? theme.ink : theme.secondaryInk.opacity(0.4))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canGoNext)
+            .accessibilityLabel("Next Chapter")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(theme.chromeSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(theme.chromeBorder, lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(theme.isDark ? 0.35 : 0.10), radius: 12, y: 4)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .frame(maxWidth: 640)
+        .opacity(effectiveChromeVisible ? 1 : 0)
+        .offset(y: effectiveChromeVisible ? 0 : -28)
+        .scaleEffect(effectiveChromeVisible ? 1 : 0.97, anchor: .top)
+        .allowsHitTesting(effectiveChromeVisible)
+        .accessibilityHidden(!effectiveChromeVisible)
+        .animation(Self.chromeAnimation, value: effectiveChromeVisible)
+    }
+
     private static func tapEdgeWidth(for viewportWidth: CGFloat) -> CGFloat {
         min(max(56, viewportWidth * 0.24), viewportWidth * 0.35)
     }
@@ -591,6 +703,7 @@ struct ReaderView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { turnPageForward() }
             }
+            .padding(.top, effectiveChromeVisible ? 64 : 0)
             .padding(.bottom, isChromeVisible ? 108 : 0)
         }
     }
@@ -624,7 +737,7 @@ struct ReaderView: View {
     #endif
 
     private func toggleChrome() {
-        withAnimation(.easeInOut(duration: 0.2)) {
+        withAnimation(Self.chromeAnimation) {
             isChromeVisible.toggle()
         }
     }
